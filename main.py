@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import textwrap
 import time
@@ -23,6 +24,8 @@ CLIENT_SECRET = os.environ["CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["REFRESH_TOKEN"]
 
 VOICE = "en-US-AndrewNeural"
+SPEECH_RATE = "+24%"
+SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
 
 
@@ -120,20 +123,67 @@ def generate_scripts(trending_titles: list[str], past_titles: list[str]) -> Epis
     raise last_err
 
 
+def _format_srt_ts(seconds: float) -> str:
+    ms = max(int(round(seconds * 1000)), 0)
+    hours = ms // 3_600_000
+    rem = ms % 3_600_000
+    minutes = rem // 60_000
+    rem %= 60_000
+    secs = rem // 1000
+    millis = rem % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _build_short_cues_from_words(word_events: list[tuple[float, float, str]], chunk_size: int = 3) -> str:
+    if not word_events:
+        return ""
+    blocks = []
+    idx = 1
+    for i in range(0, len(word_events), chunk_size):
+        chunk = word_events[i : i + chunk_size]
+        start_s = chunk[0][0]
+        end_s = max(chunk[-1][1], start_s + 0.25)
+        if i + chunk_size < len(word_events):
+            next_start = word_events[i + chunk_size][0]
+            if next_start > end_s:
+                end_s = min(next_start, end_s + 0.12)
+        words = " ".join(w.strip() for _, _, w in chunk if w.strip()).upper()
+        if not words:
+            continue
+        blocks.append(f"{idx}\n{_format_srt_ts(start_s)} --> {_format_srt_ts(end_s)}\n{words}\n")
+        idx += 1
+    return "\n".join(blocks)
+
+
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
-    communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
+    communicate = edge_tts.Communicate(
+        text,
+        VOICE,
+        rate=SPEECH_RATE,
+        pitch=SPEECH_PITCH,
+    )
     submaker = edge_tts.SubMaker()
+    word_events: list[tuple[float, float, str]] = []
+
     with open(mp3_path, "wb") as f:
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 f.write(chunk["data"])
             elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                 submaker.feed(chunk)
+                if chunk["type"] == "WordBoundary":
+                    start_s = chunk.get("offset", 0) / 10_000_000.0
+                    dur_s = chunk.get("duration", 2_000_000) / 10_000_000.0
+                    word_text = chunk.get("text", "")
+                    if word_text:
+                        word_events.append((start_s, start_s + dur_s, word_text))
 
-    srt_text = submaker.get_srt().strip()
+    srt_text = _build_short_cues_from_words(word_events, chunk_size=3).strip()
     if not srt_text:
-        clean_line = text.replace("\n", " ").strip()
-        srt_text = f"1\n00:00:00,000 --> 00:00:08,000\n{clean_line}\n"
+        srt_text = submaker.get_srt().strip()
+    if not srt_text:
+        clean_line = re.sub(r"\s+", " ", text).strip().upper()
+        srt_text = f"1\n00:00:00,000 --> 00:00:06,000\n{clean_line}\n"
 
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write(srt_text + "\n")
@@ -142,20 +192,36 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
 def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str, width: int, height: int):
     full_prompt = (
         f"3D Roblox animation movie still, {prompt}, blocky Roblox avatar characters, "
-        "vibrant colors, Blender Cycles render, Roblox Brookhaven aesthetic, high detail, 4k"
+        "vibrant colors, Blender Cycles render, Roblox Brookhaven aesthetic, high detail, 4k, no text"
     )
-    try:
-        img = hf_client.text_to_image(
-            full_prompt,
-            model="black-forest-labs/FLUX.1-schnell",
-            width=width,
-            height=height,
-        )
-        img.save(out_path)
-    except Exception as e:
-        print(f"Image fallback for {out_path}: {e}")
-        img = Image.new("RGB", (width, height), color=(25, 35, 65))
-        img.save(out_path)
+    image_models = [
+        "black-forest-labs/FLUX.1-schnell",
+        "stabilityai/sdxl-turbo",
+    ]
+    last_err = None
+
+    for model_name in image_models:
+        for attempt in range(2):
+            try:
+                img = hf_client.text_to_image(
+                    full_prompt,
+                    model=model_name,
+                    width=width,
+                    height=height,
+                )
+                img.save(out_path)
+                return
+            except Exception as e:
+                last_err = e
+                print(f"Image attempt failed ({model_name}, try {attempt + 1}): {e}")
+                time.sleep(2 * (attempt + 1))
+
+    print(f"All image models failed for {out_path}: {last_err}")
+    img = Image.new("RGB", (width, height), color=(22, 32, 64))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([(0, int(height * 0.65)), (width, height)], fill=(35, 75, 55))
+    draw.rectangle([(int(width * 0.42), int(height * 0.35)), (int(width * 0.58), int(height * 0.72))], fill=(245, 200, 60))
+    img.save(out_path)
 
 
 def get_audio_duration(mp3_path: str) -> float:
@@ -171,15 +237,17 @@ def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str
     dur = get_audio_duration(mp3_path)
     frames = max(int(dur * 25), 25)
     if idx % 2 == 0:
-        zoom_expr = "zoom='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        zoom_expr = "zoom='min(zoom+0.0015,1.20)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
     else:
-        zoom_expr = "zoom='if(lte(zoom,1.0),1.18,max(1.001,zoom-0.0012))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        zoom_expr = "zoom='if(lte(zoom,1.0),1.20,max(1.001,zoom-0.0015))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
 
-    font_size = 16 if width > height else 14
+    is_vertical = height > width
+    font_size = 18 if is_vertical else 17
+    margin_v = 110 if is_vertical else 48
     style = (
-        f"FontName=DejaVu Sans,FontSize={font_size},"
-        f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-        f"BorderStyle=1,Outline=2,Alignment=2,MarginV=35"
+        f"FontName=DejaVu Sans,FontSize={font_size},Bold=1,"
+        f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,"
+        f"BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV={margin_v}"
     )
     vf_with_subs = (
         f"scale={width*2}:{height*2},"
@@ -312,3 +380,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+        
