@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import textwrap
+import time
 from datetime import datetime, timedelta, timezone
 
 import edge_tts
@@ -90,16 +91,33 @@ def generate_scripts(trending_titles: list[str], past_titles: list[str]) -> Epis
     5. Every `visual_prompt` must describe a high-quality 3D Roblox animation frame (blocky Roblox characters, expressive faces, Brookhaven-style town streets/houses/schools, cinematic lighting, no text in image).
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=EpisodePlan,
-            temperature=0.85,
-        ),
-    )
-    return EpisodePlan.model_validate_json(response.text)
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
+    last_err = None
+
+    for model_name in models_to_try:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=EpisodePlan,
+                        temperature=0.85,
+                    ),
+                )
+                return EpisodePlan.model_validate_json(response.text)
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                    wait_sec = 5 * (attempt + 1)
+                    print(f"Gemini {model_name} busy ({err_str[:60]}), retrying in {wait_sec}s...")
+                    time.sleep(wait_sec)
+                else:
+                    raise
+
+    raise last_err
 
 
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
@@ -294,4 +312,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
