@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -32,7 +33,10 @@ HISTORY_FILE = "history.json"
 class Scene(BaseModel):
     narration: str = Field(description="Fast-paced spoken storytelling line (12-16 words).")
     visual_prompt: str = Field(
-        description="3D Roblox animation frame: blocky Roblox avatars, expressive faces, dramatic lighting, Brookhaven town."
+        description=(
+            "Detailed 3D Roblox town scene with blocky Roblox characters, houses, street, cars or trees, "
+            "expressive faces, cinematic lighting, no text."
+        )
     )
 
 
@@ -90,7 +94,7 @@ def generate_short_script(trending_titles: list[str], past_titles: list[str]) ->
     2. Scene 1's `narration` MUST start with: "In my town,"
     3. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-17 words (around 380-430 words total across all 28 scenes) so that at fast speech speed the total runtime lands between 125 and 158 seconds (2.1 to 2.6 minutes).
     4. Keep the pacing intense: hook in scene 1, fast escalation, mystery clues, shocking twist around scene 22, and a punchy ending.
-    5. Every `visual_prompt` must describe a vivid 3D Roblox animation frame (blocky Roblox avatars, dynamic camera angle, expressive faces, Brookhaven-style streets/houses/schools, cinematic lighting, vibrant colors, no text in image).
+    5. Every `visual_prompt` MUST include blocky Roblox characters in action AND a full town environment (colorful houses, town road, school/park/shops, sky, lighting) — never just a close-up wall or empty background, and never any text in the image.
     """
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
@@ -133,6 +137,21 @@ def _format_srt_ts(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
+def _build_3word_srt_fallback(text: str, duration_sec: float) -> str:
+    words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
+    if not words:
+        return f"1\n00:00:00,000 --> {_format_srt_ts(max(duration_sec, 1.0))}\nSTORY\n"
+
+    chunks = [" ".join(words[i : i + 3]).upper() for i in range(0, len(words), 3)]
+    step = max(duration_sec, 1.5) / len(chunks)
+    blocks = []
+    for idx, chunk in enumerate(chunks):
+        start_s = idx * step
+        end_s = max((idx + 1) * step - 0.04, start_s + 0.2)
+        blocks.append(f"{idx + 1}\n{_format_srt_ts(start_s)} --> {_format_srt_ts(end_s)}\n{chunk}\n")
+    return "\n".join(blocks)
+
+
 def _build_short_cues_from_words(word_events: list[tuple[float, float, str]], chunk_size: int = 3) -> str:
     if not word_events:
         return ""
@@ -145,13 +164,22 @@ def _build_short_cues_from_words(word_events: list[tuple[float, float, str]], ch
         if i + chunk_size < len(word_events):
             next_start = word_events[i + chunk_size][0]
             if next_start > end_s:
-                end_s = min(next_start, end_s + 0.10)
+                end_s = min(next_start, end_s + 0.08)
         words = " ".join(w.strip() for _, _, w in chunk if w.strip()).upper()
         if not words:
             continue
         blocks.append(f"{idx}\n{_format_srt_ts(start_s)} --> {_format_srt_ts(end_s)}\n{words}\n")
         idx += 1
     return "\n".join(blocks)
+
+
+def get_audio_duration(mp3_path: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", mp3_path,
+    ]
+    out = subprocess.check_output(cmd).decode().strip()
+    return max(float(out), 1.5)
 
 
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
@@ -179,72 +207,39 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
 
     srt_text = _build_short_cues_from_words(word_events, chunk_size=3).strip()
     if not srt_text:
-        srt_text = submaker.get_srt().strip()
-    if not srt_text:
-        clean_line = re.sub(r"\s+", " ", text).strip().upper()
-        srt_text = f"1\n00:00:00,000 --> 00:00:05,000\n{clean_line}\n"
+        dur = get_audio_duration(mp3_path)
+        srt_text = _build_3word_srt_fallback(text, dur).strip()
 
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write(srt_text + "\n")
 
 
-def _generate_via_ai_horde(prompt: str, out_path: str, width: int, height: int) -> bool:
+def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: int, seed: int) -> bool:
     try:
-        payload = json.dumps({
-            "prompt": prompt,
-            "params": {
-                "width": 576,
-                "height": 1024,
-                "steps": 20,
-                "n": 1,
-            },
-            "nsfw": False,
-            "r2": True,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            "https://aihorde.net/api/v2/generate/async",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "apikey": "0000000000",
-                "Client-Agent": "YouTubeBot:1.0:github",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            job = json.loads(resp.read().decode("utf-8"))
-        job_id = job.get("id")
-        if not job_id:
+        encoded = urllib.parse.quote(prompt)
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&seed={seed}&nologo=true"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        tmp_path = f"{out_path}.raw"
+        with urllib.request.urlopen(req, timeout=35) as resp:
+            data = resp.read()
+        if len(data) < 4000:
             return False
-
-        for _ in range(25):
-            time.sleep(3)
-            check_req = urllib.request.Request(
-                f"https://aihorde.net/api/v2/generate/status/{job_id}",
-                headers={"Client-Agent": "YouTubeBot:1.0:github"},
-            )
-            with urllib.request.urlopen(check_req, timeout=15) as status_resp:
-                status = json.loads(status_resp.read().decode("utf-8"))
-            if status.get("done"):
-                gens = status.get("generations", [])
-                if gens and gens[0].get("img"):
-                    img_url = gens[0]["img"]
-                    tmp_path = f"{out_path}.webp"
-                    urllib.request.urlretrieve(img_url, tmp_path)
-                    with Image.open(tmp_path) as im:
-                        im.convert("RGB").resize((width, height), Image.LANCZOS).save(out_path)
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                    return True
-                return False
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        with Image.open(tmp_path) as im:
+            im.convert("RGB").resize((width, height), Image.LANCZOS).save(out_path)
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        return True
     except Exception as e:
-        print(f"AI Horde fallback failed: {e}")
-    return False
+        print(f"Pollinations image failed: {e}")
+        return False
 
 
-def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str, width: int, height: int):
+def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str, width: int, height: int, idx: int = 0):
     full_prompt = (
-        f"3D Roblox animation movie frame, {prompt}, blocky Roblox avatar characters, "
-        "vibrant colors, Blender Cycles 3D render, Roblox Brookhaven aesthetic, cinematic lighting, high detail, no text"
+        f"3D Roblox animation render, {prompt}, blocky Roblox characters with faces and outfits, "
+        "full Roblox town street with colorful houses, trees, and sky, bright cinematic lighting, no text, no watermark"
     )
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
@@ -266,44 +261,29 @@ def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str
                 print(f"HF attempt failed ({model_name}, try {attempt + 1}): {e}")
                 time.sleep(2 * (attempt + 1))
 
-    if _generate_via_ai_horde(full_prompt, out_path, width, height):
-        print(f"Generated {out_path} via AI Horde fallback.")
+    if _generate_via_pollinations(full_prompt, out_path, width, height, seed=1000 + idx * 37):
+        print(f"Generated {out_path} via Pollinations.")
         return
 
-    print(f"All image providers failed for {out_path}; drawing styled scene card.")
-    img = Image.new("RGB", (width, height), color=(18, 28, 58))
+    print(f"WARNING: All image providers failed for {out_path}; using dark town backdrop.")
+    img = Image.new("RGB", (width, height), color=(24, 34, 62))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([(0, int(height * 0.62)), (width, height)], fill=(32, 78, 54))
-    draw.rectangle([(int(width * 0.40), int(height * 0.34)), (int(width * 0.60), int(height * 0.70))], fill=(245, 198, 55))
+    draw.rectangle([(0, int(height * 0.72)), (width, height)], fill=(38, 42, 52))
     img.save(out_path)
-
-
-def get_audio_duration(mp3_path: str) -> float:
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", mp3_path
-    ]
-    out = subprocess.check_output(cmd).decode().strip()
-    return max(float(out), 1.5)
 
 
 def _get_dynamic_motion_expr(idx: int, frames: int) -> str:
     mode = idx % 5
     if mode == 0:
-        # Fast dramatic zoom-in toward center
-        return "zoom='min(zoom+0.0022,1.26)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        return "zoom='min(zoom+0.0020,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
     elif mode == 1:
-        # Pan left-to-right with slight zoom
-        return f"zoom='1.18':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
+        return f"zoom='1.16':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
     elif mode == 2:
-        # Zoom-out reveal
-        return "zoom='if(lte(zoom,1.02),1.26,max(1.02,zoom-0.0022))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        return "zoom='if(lte(zoom,1.02),1.22,max(1.02,zoom-0.0020))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
     elif mode == 3:
-        # Pan right-to-left with slight zoom
-        return f"zoom='1.18':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)/2'"
+        return f"zoom='1.16':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)/2'"
     else:
-        # Diagonal upward camera tilt + zoom
-        return f"zoom='min(zoom+0.0018,1.24)':x='(iw-iw/zoom)*(0.3+0.4*on/{frames})':y='(ih-ih/zoom)*(1-on/{frames})'"
+        return f"zoom='min(zoom+0.0016,1.20)':x='(iw-iw/zoom)*(0.25+0.5*on/{frames})':y='(ih-ih/zoom)*(0.85-0.35*on/{frames})'"
 
 
 def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str, width: int, height: int, idx: int):
@@ -311,10 +291,11 @@ def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str
     frames = max(int(dur * 25), 25)
     zoom_expr = _get_dynamic_motion_expr(idx, frames)
 
+    # Compact 3-word caption near bottom of vertical 720x1280 frame
     style = (
-        "FontName=DejaVu Sans,FontSize=18,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,"
-        "BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=115"
+        "FontName=DejaVu Sans,FontSize=12,Bold=1,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
+        "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=140"
     )
     vf_with_subs = (
         f"scale={width*2}:{height*2},"
@@ -324,7 +305,7 @@ def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str
     cmd = [
         "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
         "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path
+        "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
     ]
     try:
         subprocess.run(cmd, check=True)
@@ -336,7 +317,7 @@ def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str
         fallback_cmd = [
             "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
             "-vf", vf_no_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path
+            "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
         ]
         subprocess.run(fallback_cmd, check=True)
 
@@ -389,7 +370,7 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
         png = f"work/short_{i}.png"
         mp4 = f"work/short_{i}.mp4"
         await generate_tts(scene.narration, mp3, srt)
-        generate_roblox_image(hf_client, scene.visual_prompt, png, width, height)
+        generate_roblox_image(hf_client, scene.visual_prompt, png, width, height, idx=i)
         build_scene_clip(png, mp3, srt, mp4, width, height, i)
         clips.append(mp4)
     concat_clips(clips, out_mp4, max_seconds=162.0)
@@ -422,3 +403,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+        
