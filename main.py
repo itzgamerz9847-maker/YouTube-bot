@@ -1,9 +1,12 @@
 import asyncio
+import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -24,6 +27,9 @@ HF_TOKEN = os.environ["HF_TOKEN"]
 CLIENT_ID = os.environ["CLIENT_ID"]
 CLIENT_SECRET = os.environ["CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["REFRESH_TOKEN"]
+# Optional: free Cloudflare Workers AI image generation (10,000 free neurons per day)
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
 
 VOICE = "en-US-AndrewNeural"
 FALLBACK_VOICES = [
@@ -46,6 +52,8 @@ MIN_WORDS_TOTAL = 350
 MAX_WORDS_TOTAL = 450
 # If more than this many images fall back to the plain PIL drawing, stop before uploading
 MAX_FALLBACK_IMAGES = 6
+# Images reused from earlier beats when every provider fails; too many makes the video repetitive
+MAX_REUSED_IMAGES = 24
 
 # Art direction goes FIRST in every prompt (SDXL-Turbo only reads the first ~77 tokens).
 # Describe what we want; image models ignore or even misread "no X" phrases.
@@ -69,7 +77,10 @@ BAD_STYLE_WORDS = re.compile(
 )
 
 HF_STATE = {"disabled": False}
-IMAGE_STATS = {"hf": 0, "pollinations": 0, "fallback": 0}
+CF_STATE = {"disabled": False}
+POLL_STATE = {"disabled": False}
+IMAGE_STATS = {"cloudflare": 0, "hf": 0, "pollinations": 0, "reused": 0, "fallback": 0}
+GENERATED_IMAGES: list[tuple[str, str]] = []  # (path, condition_type) of images made this run
 
 BeatCondition = Literal["narrator_reaction", "situation_action", "town_setting", "clue_closeup"]
 
@@ -421,6 +432,8 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
                 await asyncio.sleep(wait_sec)
 
     raise RuntimeError(f"All TTS attempts failed: {last_err}")
+
+
 def _finalize_crisp_image(raw_path: str, out_path: str, width: int, height: int, condition_type: BeatCondition):
     with Image.open(raw_path) as im:
         rgb = im.convert("RGB")
@@ -474,7 +487,6 @@ def _draw_roblox_fallback_scene(out_path: str, width: int, height: int, seed_idx
     final_img = img.resize((width, height), Image.Resampling.LANCZOS)
     final_img.save(out_path, "PNG", optimize=True)
 
-
 def _generate_via_pollinations(
     prompt: str, out_path: str, width: int, height: int, seed: int, condition_type: BeatCondition
 ) -> bool:
@@ -497,12 +509,84 @@ def _generate_via_pollinations(
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             return True
+        except urllib.error.HTTPError as e:
+            print(f"Pollinations image failed (try {attempt + 1}): {e}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            if e.code == 402:
+                # Free per-IP limit reached (shared GitHub runner IPs hit it often); stop asking this run
+                POLL_STATE["disabled"] = True
+                return False
+            time.sleep(4 * (attempt + 1))
         except Exception as e:
             print(f"Pollinations image failed (try {attempt + 1}): {e}")
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             time.sleep(4 * (attempt + 1))
     return False
+
+
+def _generate_via_cloudflare(
+    prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
+) -> bool:
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN) or CF_STATE["disabled"]:
+        return False
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+        "/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    )
+    tmp_path = f"{out_path}.cf.png"
+    for attempt in range(2):
+        try:
+            payload = json.dumps({"prompt": prompt[:2000], "num_steps": 4}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {CF_API_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            b64 = (body.get("result") or {}).get("image")
+            if not b64:
+                raise ValueError(f"no image in response: {str(body)[:200]}")
+            with open(tmp_path, "wb") as f:
+                f.write(base64.b64decode(b64))
+            _finalize_crisp_image(tmp_path, out_path, width, height, condition_type)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return True
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="ignore")[:300]
+            print(f"Cloudflare image failed (try {attempt + 1}): HTTP {e.code} {detail}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            lowered = detail.lower()
+            if e.code in (401, 403) or "4006" in detail or "daily free allocation" in lowered:
+                CF_STATE["disabled"] = True
+                print("Cloudflare is unavailable (bad token or daily free limit); skipping it this run.")
+                return False
+            time.sleep(3 * (attempt + 1))
+        except Exception as e:
+            print(f"Cloudflare image failed (try {attempt + 1}): {e}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            time.sleep(3 * (attempt + 1))
+    return False
+
+
+def _reuse_earlier_image(out_path: str, condition_type: BeatCondition, seed_idx: int) -> bool:
+    """When every provider fails, reuse a real image from this run (different camera move)."""
+    if not GENERATED_IMAGES:
+        return False
+    same_type = [p for p, c in GENERATED_IMAGES if c == condition_type and os.path.exists(p)]
+    pool = same_type or [p for p, _ in GENERATED_IMAGES if os.path.exists(p)]
+    if not pool:
+        return False
+    shutil.copyfile(pool[seed_idx % len(pool)], out_path)
+    return True
 
 
 def _clean_visual_text(text: str) -> str:
@@ -518,7 +602,7 @@ def generate_beat_image(
     height: int,
     seed_idx: int,
 ) -> str:
-    """Create one beat image. Returns which source made it: hf, pollinations or fallback."""
+    """Create one beat image. Returns the source: cloudflare, hf, pollinations, reused or fallback."""
     situation = _clean_visual_text(beat.scene_condition)
     action = _clean_visual_text(beat.visual_prompt)
     condition_framing = {
@@ -528,12 +612,17 @@ def generate_beat_image(
         "clue_closeup": f"close-up of the key object, {situation}, {ROBLOX_AVATAR} nearby",
     }[beat.condition_type]
 
-    full_prompt = f"{STYLE_PREFIX}. {condition_framing}. {action}."
+    full_prompt = f"{STYLE_PREFIX}. {condition_framing}. {action}. Main subject centered in the frame."
 
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
         "stabilityai/sdxl-turbo",
     ]
+
+    if _generate_via_cloudflare(full_prompt, out_path, width, height, beat.condition_type):
+        IMAGE_STATS["cloudflare"] += 1
+        GENERATED_IMAGES.append((out_path, beat.condition_type))
+        return "cloudflare"
 
     if not HF_STATE["disabled"]:
         for model_name in image_models:
@@ -551,6 +640,7 @@ def generate_beat_image(
                     if os.path.exists(tmp_hf):
                         os.remove(tmp_hf)
                     IMAGE_STATS["hf"] += 1
+                    GENERATED_IMAGES.append((out_path, beat.condition_type))
                     return "hf"
                 except Exception as e:
                     if os.path.exists(tmp_hf):
@@ -565,11 +655,17 @@ def generate_beat_image(
             if HF_STATE["disabled"]:
                 break
 
-    if _generate_via_pollinations(
+    if not POLL_STATE["disabled"] and _generate_via_pollinations(
         full_prompt, out_path, width, height, seed=3000 + seed_idx * 43, condition_type=beat.condition_type
     ):
         IMAGE_STATS["pollinations"] += 1
+        GENERATED_IMAGES.append((out_path, beat.condition_type))
         return "pollinations"
+
+    if _reuse_earlier_image(out_path, beat.condition_type, seed_idx):
+        print(f"All providers failed for {out_path}; reusing an earlier image from this run.")
+        IMAGE_STATS["reused"] += 1
+        return "reused"
 
     print(f"WARNING: Image providers failed for {out_path}; drawing Roblox scene fallback.")
     _draw_roblox_fallback_scene(out_path, width, height, seed_idx)
@@ -760,10 +856,11 @@ async def build_daily_short(
             _trim_audio_segment(full_mp3, seg_m4a, w_start, seg_dur)
             _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
             generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
-            if IMAGE_STATS["fallback"] > MAX_FALLBACK_IMAGES:
+            if IMAGE_STATS["fallback"] > MAX_FALLBACK_IMAGES or IMAGE_STATS["reused"] > MAX_REUSED_IMAGES:
                 raise RuntimeError(
-                    f"{IMAGE_STATS['fallback']} images fell back to plain drawings "
-                    f"(limit {MAX_FALLBACK_IMAGES}); stopping before upload. Stats: {IMAGE_STATS}"
+                    "Too many images could not be generated (plain drawings: "
+                    f"{IMAGE_STATS['fallback']}/{MAX_FALLBACK_IMAGES}, reused: "
+                    f"{IMAGE_STATS['reused']}/{MAX_REUSED_IMAGES}); stopping before upload. Stats: {IMAGE_STATS}"
                 )
             build_beat_clip(png, seg_m4a, seg_srt, mp4, width, height, beat.condition_type, beat_counter)
             clips.append(mp4)
@@ -830,4 +927,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
