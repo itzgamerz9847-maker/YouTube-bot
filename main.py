@@ -36,9 +36,10 @@ SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
 FPS = 25
 
-ROBLOX_NARRATOR = (
-    "a blocky 3D Roblox avatar narrator with dark hair, a dark jacket and white shirt, "
-    "expressive Roblox face and animated pose telling the story"
+# Strict blocky 3D Roblox avatar description so models do not draw realistic humans
+ROBLOX_AVATAR = (
+    "a blocky 3D Roblox avatar character with a cube-shaped head, blocky torso, rectangular arms and legs, "
+    "classic simple Roblox face, wearing a dark hoodie and jeans"
 )
 
 BeatCondition = Literal["narrator_reaction", "situation_action", "town_setting", "clue_closeup"]
@@ -48,10 +49,10 @@ class VisualBeat(BaseModel):
     condition_type: BeatCondition = Field(
         description=(
             "Match the exact situation in this half of the narration: "
-            "'narrator_reaction' shows the blocky Roblox narrator speaking/reacting to the moment, "
-            "'situation_action' shows blocky Roblox characters and townspeople acting out the condition, "
+            "'narrator_reaction' shows the blocky 3D Roblox avatar reacting to the moment, "
+            "'situation_action' shows blocky 3D Roblox avatars and townspeople acting out the condition, "
             "'town_setting' shows the 3D Roblox town street/plaza/buildings in that condition, "
-            "'clue_closeup' shows a close-up of the key object or clue in 3D Roblox style."
+            "'clue_closeup' shows a close-up of the key object or clue in 3D Roblox game style."
         )
     )
     scene_condition: str = Field(
@@ -59,8 +60,8 @@ class VisualBeat(BaseModel):
     )
     visual_prompt: str = Field(
         description=(
-            "Detailed 3D Roblox animation frame with blocky Roblox avatar characters, Brookhaven-style town, "
-            "vibrant 3D lighting, no text or watermarks."
+            "3D Roblox game screenshot/render with blocky Roblox avatars, Roblox Brookhaven houses and roads, "
+            "bright 3D game colors, no text or watermarks."
         )
     )
 
@@ -82,7 +83,7 @@ class ShortEpisodePlan(BaseModel):
     description: str = Field(description="SEO YouTube Shorts description for the story.")
     tags: list[str] = Field(description="12 relevant Roblox animation tags.")
     scenes: list[Scene] = Field(
-        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute Roblox animation story starting with 'In my town,'."
+        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute 3D Roblox story starting with 'In my town,'."
     )
 
 
@@ -160,7 +161,7 @@ def generate_short_script(trending_titles: list[str], past_entries: list[dict]) 
     seen_title_keys = {_normalize_title_key(t) for t in past_titles if t}
 
     prompt = f"""
-    You are a viral Roblox animation YouTube Shorts storyteller.
+    You are a viral 3D Roblox animation YouTube Shorts storyteller.
     Trending Roblox video titles right now: {json.dumps(trending_titles)}
     Previously used titles (DO NOT REPEAT OR REPHRASE THESE): {json.dumps(past_titles)}
     Previously used story angles/plots (DO NOT REUSE THESE CONCEPTS, TWISTS, OR MAIN GIMMICKS): {json.dumps(past_angles)}
@@ -172,8 +173,8 @@ def generate_short_script(trending_titles: list[str], past_entries: list[dict]) 
     3. Scene 1's `narration` MUST start with: "In my town,"
     4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
     5. Every scene MUST have 2 `beats` matching the first half and second half of that scene's narration.
-    6. Every `visual_prompt` MUST be 3D Roblox animation style with blocky Roblox avatar characters, Brookhaven-style town buildings, roads, parks, and dramatic 3D game/animation lighting.
-    7. Regularly show the blocky Roblox narrator reacting/speaking alongside townspeople, town center landmarks, and close-up clues matching the exact situation in the narration.
+    6. Every `visual_prompt` MUST be 3D Roblox game style with blocky Roblox avatars, Brookhaven-style town houses, roads, parks, and 3D game lighting — NEVER realistic human faces or anime/photorealistic people.
+    7. Regularly show the blocky 3D Roblox avatar reacting to events alongside blocky Roblox townspeople, Roblox town landmarks, and close-up clues matching the exact situation in the narration.
     8. Never put text, captions, or letters inside any `visual_prompt`.
     """
 
@@ -264,10 +265,10 @@ def _build_short_cues_from_words(word_events: list[tuple[float, float, str]], ch
     return "\n".join(blocks)
 
 
-def get_audio_duration(mp3_path: str) -> float:
+def get_audio_duration(audio_path: str) -> float:
     cmd = [
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", mp3_path,
+        "-of", "default=noprint_wrappers=1:nokey=1", audio_path,
     ]
     out = subprocess.check_output(cmd).decode().strip()
     return max(float(out), 1.5)
@@ -335,18 +336,15 @@ def _finalize_crisp_image(raw_path: str, out_path: str, width: int, height: int,
 
 
 def _draw_roblox_fallback_scene(out_path: str, width: int, height: int, seed_idx: int):
-    # Blocky 3D Roblox-style fallback scene if external image APIs fail
     canvas_w, canvas_h = width * 2, height * 2
     img = Image.new("RGB", (canvas_w, canvas_h), color=(54, 124, 212))
     draw = ImageDraw.Draw(img)
 
-    # Roblox sky & blocky sun
     draw.rectangle([(0, 0), (canvas_w, int(canvas_h * 0.56))], fill=(66, 142, 232))
     sx = int(canvas_w * 0.78)
     sy = int(canvas_h * 0.14)
     draw.rectangle([(sx - 90, sy - 90), (sx + 90, sy + 90)], fill=(255, 224, 72))
 
-    # Blocky town buildings
     b_colors = [(224, 88, 76), (82, 168, 232), (242, 186, 66), (156, 104, 214)]
     for b in range(4):
         x0 = int(canvas_w * (0.04 + b * 0.24))
@@ -356,11 +354,9 @@ def _draw_roblox_fallback_scene(out_path: str, width: int, height: int, seed_idx
         draw.rectangle([(x0, y0), (x1, y1)], fill=b_colors[(b + seed_idx) % len(b_colors)])
         draw.rectangle([(x0 + 24, y0 + 36), (x0 + 74, y0 + 86)], fill=(220, 245, 255))
 
-    # Roblox baseplate grass & road
     draw.rectangle([(0, int(canvas_h * 0.56)), (canvas_w, canvas_h)], fill=(75, 168, 86))
     draw.rectangle([(0, int(canvas_h * 0.64)), (canvas_w, int(canvas_h * 0.80))], fill=(58, 62, 74))
 
-    # Blocky Roblox character
     cx = int(canvas_w * 0.36)
     cy = int(canvas_h * 0.50)
     draw.rectangle([(cx - 56, cy - 64), (cx + 56, cy + 48)], fill=(255, 206, 138))
@@ -408,23 +404,23 @@ def generate_beat_image(
 ):
     condition_framing = {
         "narrator_reaction": (
-            f"medium shot of {ROBLOX_NARRATOR} reacting with expressive emotion while {beat.scene_condition}"
+            f"medium shot of {ROBLOX_AVATAR} reacting with expressive blocky Roblox face while {beat.scene_condition}"
         ),
         "situation_action": (
-            f"dynamic 3D Roblox scene showing {ROBLOX_NARRATOR} and blocky Roblox townspeople during {beat.scene_condition}"
+            f"3D Roblox game scene showing {ROBLOX_AVATAR} and blocky Roblox avatars during {beat.scene_condition}"
         ),
         "town_setting": (
-            f"wide 3D Roblox Brookhaven town view showing streets, houses, shops, and {ROBLOX_NARRATOR} during {beat.scene_condition}"
+            f"wide 3D Roblox Brookhaven town street with colorful blocky buildings, trees, and {ROBLOX_AVATAR} during {beat.scene_condition}"
         ),
         "clue_closeup": (
-            f"close-up 3D Roblox shot focusing on the key clue or object tied to {beat.scene_condition}, held or spotted by {ROBLOX_NARRATOR}"
+            f"close-up 3D Roblox game view on the key clue or object tied to {beat.scene_condition} with {ROBLOX_AVATAR}"
         ),
     }[beat.condition_type]
 
     full_prompt = (
-        f"3D Roblox animation movie frame, {condition_framing}, {beat.visual_prompt}, "
-        "blocky Roblox avatar characters, Brookhaven town aesthetic, bright 3D game lighting, crisp detail, "
-        "no text, no captions, no watermarks"
+        f"Roblox 3D render, blocky Roblox avatar rig, {condition_framing}, {beat.visual_prompt}, "
+        "Roblox Brookhaven town environment, smooth plastic 3D game parts, bright lighting, "
+        "no text, no captions, no watermarks, no realistic human faces"
     )
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
@@ -476,7 +472,7 @@ def _get_beat_motion_expr(condition_type: BeatCondition, beat_idx: int, frames: 
         return f"zoom='1.12':x='(iw-iw/zoom)*(0.2+0.6*(on/{f_denom}))':y='ih*0.38-(ih/zoom*0.38)'"
     if condition_type == "town_setting":
         if beat_idx % 2 == 0:
-            return f"zoom='1.12':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
+             return f"zoom='1.12':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
         return f"zoom='1.15-0.10*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
     return f"zoom='1.12':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*(0.72-0.22*(on/{f_denom}))'"
 
@@ -514,15 +510,16 @@ def _slice_srt_for_window(src_srt: str, dst_srt: str, start_s: float, end_s: flo
         f.write("\n".join(blocks) + ("\n" if blocks else ""))
 
 
-def _trim_audio_segment(src_mp3: str, dst_mp3: str, start_s: float, duration_s: float):
+def _trim_audio_segment(src_mp3: str, dst_m4a: str, start_s: float, duration_s: float):
     cmd = [
         "ffmpeg", "-y", "-ss", f"{start_s:.3f}", "-t", f"{duration_s:.3f}",
-        "-i", src_mp3, "-c:a", "aac", "-b:a", "128k", dst_mp3,
+        "-i", src_mp3, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst_m4a,
     ]
+    subprocess.run(cmd, check=True)
 
 def build_beat_clip(
     img_path: str,
-    seg_mp3_path: str,
+    seg_audio_path: str,
     seg_srt_path: str,
     clip_path: str,
     width: int,
@@ -530,7 +527,7 @@ def build_beat_clip(
     condition_type: BeatCondition,
     beat_idx: int,
 ):
-    dur = get_audio_duration(seg_mp3_path)
+    dur = get_audio_duration(seg_audio_path)
     frames = max(int(round(dur * FPS)), FPS)
     zoom_expr = _get_beat_motion_expr(condition_type, beat_idx, frames)
 
@@ -544,7 +541,7 @@ def build_beat_clip(
     vf_with_subs = f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
 
     cmd = [
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
+        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_audio_path,
         "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
     ]
@@ -552,7 +549,7 @@ def build_beat_clip(
         subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError:
         fallback_cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
+            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_audio_path,
             "-vf", vf_base, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
         ]
@@ -615,7 +612,7 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
                 VisualBeat(
                     condition_type="narrator_reaction",
                     scene_condition=scene.narration,
-                    visual_prompt=f"{ROBLOX_NARRATOR} in the 3D Roblox town while {scene.narration}",
+                    visual_prompt=f"{ROBLOX_AVATAR} in the 3D Roblox town while {scene.narration}",
                 )
             )
 
@@ -624,15 +621,15 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
 
         for b_idx, (beat, (w_start, w_end)) in enumerate(zip(beats, windows)):
             seg_dur = max(w_end - w_start, 0.6)
-            seg_mp3 = f"work/beat_{i}_{b_idx}.aac"
+            seg_m4a = f"work/beat_{i}_{b_idx}.m4a"
             seg_srt = f"work/beat_{i}_{b_idx}.srt"
             png = f"work/beat_{i}_{b_idx}.png"
             mp4 = f"work/beat_{i}_{b_idx}.mp4"
 
-            _trim_audio_segment(full_mp3, seg_mp3, w_start, seg_dur)
+            _trim_audio_segment(full_mp3, seg_m4a, w_start, seg_dur)
             _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
             generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
-            build_beat_clip(png, seg_mp3, seg_srt, mp4, width, height, beat.condition_type, beat_counter)
+            build_beat_clip(png, seg_m4a, seg_srt, mp4, width, height, beat.condition_type, beat_counter)
             clips.append(mp4)
             beat_counter += 1
 
@@ -668,5 +665,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-                 
-    subprocess.run(cmd, check=True)
+    
