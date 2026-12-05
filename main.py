@@ -26,6 +26,11 @@ CLIENT_SECRET = os.environ["CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["REFRESH_TOKEN"]
 
 VOICE = "en-US-AndrewNeural"
+FALLBACK_VOICES = [
+    "en-US-AndrewNeural",
+    "en-US-ChristopherNeural",
+    "en-US-GuyNeural",
+]
 SPEECH_RATE = "+24%"
 SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
@@ -207,35 +212,46 @@ def get_audio_duration(mp3_path: str) -> float:
 
 
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
-    communicate = edge_tts.Communicate(
-        text,
-        VOICE,
-        rate=SPEECH_RATE,
-        pitch=SPEECH_PITCH,
-    )
-    submaker = edge_tts.SubMaker()
-    word_events: list[tuple[float, float, str]] = []
+    voices_to_try = [VOICE] + [v for v in FALLBACK_VOICES if v != VOICE]
+    last_err = None
 
-    with open(mp3_path, "wb") as f:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                submaker.feed(chunk)
-                if chunk["type"] == "WordBoundary":
-                    start_s = chunk.get("offset", 0) / 10_000_000.0
-                    dur_s = chunk.get("duration", 2_000_000) / 10_000_000.0
-                    word_text = chunk.get("text", "")
-                    if word_text:
-                        word_events.append((start_s, start_s + dur_s, word_text))
+    for voice_name in voices_to_try:
+        for attempt in range(3):
+            word_events: list[tuple[float, float, str]] = []
+            try:
+                communicate = edge_tts.Communicate(
+                    text,
+                    voice_name,
+                    rate=SPEECH_RATE,
+                    pitch=SPEECH_PITCH,
+                )
+                with open(mp3_path, "wb") as f:
+                    async for chunk in communicate.stream():
+                        if chunk["type"] == "audio":
+                            f.write(chunk["data"])
+                        elif chunk["type"] == "WordBoundary":
+                            start_s = chunk.get("offset", 0) / 10_000_000.0
+                            dur_s = chunk.get("duration", 2_000_000) / 10_000_000.0
+                            word_text = chunk.get("text", "")
+                            if word_text:
+                                word_events.append((start_s, start_s + dur_s, word_text))
 
-    srt_text = _build_short_cues_from_words(word_events, chunk_size=3).strip()
-    if not srt_text:
-        dur = get_audio_duration(mp3_path)
-        srt_text = _build_3word_srt_fallback(text, dur).strip()
+                if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
+                    srt_text = _build_short_cues_from_words(word_events, chunk_size=3).strip()
+                    if not srt_text:
+                        dur = get_audio_duration(mp3_path)
+                        srt_text = _build_3word_srt_fallback(text, dur).strip()
+                    with open(srt_path, "w", encoding="utf-8") as f:
+                        f.write(srt_text + "\n")
+                    return
+                raise RuntimeError("Empty audio output from edge-tts")
+            except Exception as e:
+                last_err = e
+                wait_sec = 2 * (attempt + 1)
+                print(f"TTS failed ({voice_name}, try {attempt + 1}): {e} — retrying in {wait_sec}s...")
+                await asyncio.sleep(wait_sec)
 
-    with open(srt_path, "w", encoding="utf-8") as f:
-        f.write(srt_text + "\n")
+    raise RuntimeError(f"All TTS attempts failed: {last_err}")
 
 
 def _enhance_beat_visual(img_path: str, shot_type: ShotKind):
@@ -294,7 +310,7 @@ def generate_beat_image(
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
         "stabilityai/sdxl-turbo",
-]
+    ]
 
     generated = False
     for model_name in image_models:
@@ -330,7 +346,6 @@ def generate_beat_image(
 
 def _get_beat_motion_expr(shot_type: ShotKind, beat_idx: int, frames: int) -> str:
     if shot_type == "highlight_clue":
-        # Strong punch-in highlight on the focal object/clue
         return "zoom='min(zoom+0.0032,1.35)':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
     if shot_type == "character":
         if beat_idx % 2 == 0:
@@ -340,7 +355,6 @@ def _get_beat_motion_expr(shot_type: ShotKind, beat_idx: int, frames: int) -> st
         if beat_idx % 2 == 0:
             return f"zoom='1.16':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
         return "zoom='if(lte(zoom,1.02),1.22,max(1.02,zoom-0.0020))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    # location
     return f"zoom='1.17':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(0.75-0.25*on/{frames})'"
 
 
@@ -383,7 +397,6 @@ def _trim_audio_segment(src_mp3: str, dst_mp3: str, start_s: float, duration_s: 
         "-i", src_mp3, "-c:a", "aac", "-b:a", "128k", dst_mp3,
     ]
     subprocess.run(cmd, check=True)
-
 
 def build_beat_clip(
     img_path: str,
@@ -501,6 +514,8 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
             clips.append(mp4)
             beat_counter += 1
 
+        await asyncio.sleep(0.5)
+
     concat_clips(clips, out_mp4, max_seconds=162.0)
 
 
@@ -531,4 +546,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-        
+    
