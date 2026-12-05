@@ -105,5 +105,193 @@ def generate_scripts(trending_titles: list[str], past_titles: list[str]) -> Epis
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
     communicate = edge_tts.Communicate(text, VOICE, rate="+6%")
     submaker = edge_tts.SubMaker()
-    with open(mp3_path,
+    with open(mp3_path, "wb") as f:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+                submaker.feed(chunk)
+
+    srt_text = submaker.get_srt().strip()
+    if not srt_text:
+        clean_line = text.replace("\n", " ").strip()
+        srt_text = f"1\n00:00:00,000 --> 00:00:08,000\n{clean_line}\n"
+
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write(srt_text + "\n")
+
+
+def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str, width: int, height: int):
+    full_prompt = (
+        f"3D Roblox animation movie still, {prompt}, blocky Roblox avatar characters, "
+        "vibrant colors, Blender Cycles render, Roblox Brookhaven aesthetic, high detail, 4k"
+    )
+    try:
+        img = hf_client.text_to_image(
+            full_prompt,
+            model="black-forest-labs/FLUX.1-schnell",
+            width=width,
+            height=height,
+        )
+        img.save(out_path)
+    except Exception as e:
+        print(f"Image fallback for {out_path}: {e}")
+        img = Image.new("RGB", (width, height), color=(25, 35, 65))
+        img.save(out_path)
+
+
+def get_audio_duration(mp3_path: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", mp3_path
+    ]
+    out = subprocess.check_output(cmd).decode().strip()
+    return max(float(out), 1.5)
+
+
+def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str, width: int, height: int, idx: int):
+    dur = get_audio_duration(mp3_path)
+    frames = max(int(dur * 25), 25)
+    if idx % 2 == 0:
+        zoom_expr = "zoom='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    else:
+        zoom_expr = "zoom='if(lte(zoom,1.0),1.18,max(1.001,zoom-0.0012))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+
+    font_size = 16 if width > height else 14
+    style = (
+        f"FontName=DejaVu Sans,FontSize={font_size},"
+        f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        f"BorderStyle=1,Outline=2,Alignment=2,MarginV=35"
+    )
+    vf_with_subs = (
+        f"scale={width*2}:{height*2},"
+        f"zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25,"
+        f"subtitles=filename='{srt_path}':force_style='{style}'"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
+        "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path
+    ]
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError:
+        vf_no_subs = (
+            f"scale={width*2}:{height*2},"
+            f"zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25"
+        )
+        fallback_cmd = [
+            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
+            "-vf", vf_no_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path
+        ]
+        subprocess.run(fallback_cmd, check=True)
+
+
+def concat_clips(clip_paths: list[str], output_mp4: str, max_seconds: float | None = None):
+    list_file = f"{output_mp4}.txt"
+    with open(list_file, "w") as f:
+        for p in clip_paths:
+            f.write(f"file '{os.path.abspath(p)}'\n")
+    cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file]
+    if max_seconds:
+        cmd.extend(["-t", str(max_seconds)])
+    cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", output_mp4])
+    subprocess.run(cmd, check=True)
+
+
+def create_thumbnail(first_img_path: str, title: str, thumb_path: str):
+    img = Image.open(first_img_path).resize((1280, 720))
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 64)
+    except Exception:
+        font = ImageFont.load_default()
+
+    wrapped = textwrap.fill(title.upper()[:45], width=20)
+    draw.rectangle([(30, 480), (1250, 690)], fill=(0, 0, 0))
+    draw.text((55, 500), wrapped, font=font, fill=(255, 230, 0))
+    img.save(thumb_path, "JPEG", quality=92)
+
+
+def upload_video(youtube, video_path: str, title: str, description: str, tags: list[str], thumb_path: str | None = None):
+    body = {
+        "snippet": {
+            "title": title[:100],
+            "description": description,
+            "tags": tags,
+            "categoryId": "20",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+            "containsSyntheticMedia": True,
+        },
+    }
+    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+    video_id = response["id"]
+    print(f"Uploaded: {title} -> https://youtu.be/{video_id}")
+
+    if thumb_path and os.path.exists(thumb_path):
+        youtube.thumbnails().set(videoId=video_id, media_body=MediaFileUpload(thumb_path)).execute()
+    return video_id
+
+
+async def process_format(scenes: list[Scene], prefix: str, width: int, height: int, hf_client: InferenceClient, out_mp4: str, max_sec: float | None = None):
+    os.makedirs("work", exist_ok=True)
+    clips = []
+    for i, scene in enumerate(scenes):
+        mp3 = f"work/{prefix}_{i}.mp3"
+        srt = f"work/{prefix}_{i}.srt"
+        png = f"work/{prefix}_{i}.png"
+        mp4 = f"work/{prefix}_{i}.mp4"
+        await generate_tts(scene.narration, mp3, srt)
+        generate_roblox_image(hf_client, scene.visual_prompt, png, width, height)
+        build_scene_clip(png, mp3, srt, mp4, width, height, i)
+        clips.append(mp4)
+    concat_clips(clips, out_mp4, max_seconds=max_sec)
+
+
+async def main():
+    history = json.load(open(HISTORY_FILE)) if os.path.exists(HISTORY_FILE) else []
+    youtube = get_youtube_service()
+    hf_client = InferenceClient(token=HF_TOKEN)
+
+    trending = fetch_trending_roblox_topics(youtube)
+    plan = generate_scripts(trending, history)
+    print("Generated Episode:", plan.long_title)
+
+    await process_format(plan.long_scenes, "long", 1280, 720, hf_client, "long_today.mp4")
+    create_thumbnail("work/long_0.png", plan.long_title, "thumb.jpg")
+
+    await process_format(plan.short_scenes, "short", 720, 1280, hf_client, "short_today.mp4", max_sec=58.0)
+
+    long_id = upload_video(
+        youtube,
+        "long_today.mp4",
+        plan.long_title,
+        plan.description,
+        plan.tags,
+        thumb_path="thumb.jpg",
+    )
+    short_desc = f"Watch the full story here: https://youtu.be/{long_id}\n\n{plan.description}\n#Shorts #Roblox"
+    upload_video(
+        youtube,
+        "short_today.mp4",
+        plan.short_title,
+        short_desc,
+        plan.tags + ["Shorts"],
+    )
+
+    history.append(plan.long_title)
+    with open(HISTORY_FILE, "w") as f:
+        json.dump(history, f, indent=2)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
     
