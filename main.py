@@ -16,7 +16,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from huggingface_hub import InferenceClient
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -36,11 +36,40 @@ SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
 FPS = 25
 
-# Strict blocky 3D Roblox avatar description so models do not draw realistic humans
-ROBLOX_AVATAR = (
-    "a blocky 3D Roblox avatar character with a cube-shaped head, blocky torso, rectangular arms and legs, "
-    "classic simple Roblox face, wearing a dark hoodie and jeans"
+# Hard limits for the finished Short
+NUM_SCENES = 28
+MIN_TOTAL_SEC = 120.0
+MAX_TOTAL_SEC = 162.0
+# Script word-count window (wider than the 370-430 target so we do not retry too often;
+# the real gate is the measured audio length)
+MIN_WORDS_TOTAL = 350
+MAX_WORDS_TOTAL = 450
+# If more than this many images fall back to the plain PIL drawing, stop before uploading
+MAX_FALLBACK_IMAGES = 6
+
+# Art direction goes FIRST in every prompt (SDXL-Turbo only reads the first ~77 tokens).
+# Describe what we want; image models ignore or even misread "no X" phrases.
+STYLE_PREFIX = (
+    "3D game screenshot, Roblox style: blocky characters with cube heads, simple smiley faces, "
+    "rectangular arms and legs, glossy plastic bricks, bright saturated colors, "
+    "colorful suburban Brookhaven town with blocky houses and flat gray roads"
 )
+
+# Same narrator description in every prompt keeps the character looking consistent
+ROBLOX_AVATAR = (
+    "a blocky Roblox avatar with a cube-shaped head and classic simple face, "
+    "wearing a dark hoodie and blue jeans"
+)
+
+# Words that push image models away from the Roblox look
+BAD_STYLE_WORDS = re.compile(
+    r"\b(photorealistic|photo-realistic|hyperrealistic|realistic|photograph|photo|"
+    r"anime|manga|pixar|disney|cinematic|portrait|8k|4k)\b",
+    re.IGNORECASE,
+)
+
+HF_STATE = {"disabled": False}
+IMAGE_STATS = {"hf": 0, "pollinations": 0, "fallback": 0}
 
 BeatCondition = Literal["narrator_reaction", "situation_action", "town_setting", "clue_closeup"]
 
@@ -49,10 +78,10 @@ class VisualBeat(BaseModel):
     condition_type: BeatCondition = Field(
         description=(
             "Match the exact situation in this half of the narration: "
-            "'narrator_reaction' shows the blocky 3D Roblox avatar reacting to the moment, "
-            "'situation_action' shows blocky 3D Roblox avatars and townspeople acting out the condition, "
-            "'town_setting' shows the 3D Roblox town street/plaza/buildings in that condition, "
-            "'clue_closeup' shows a close-up of the key object or clue in 3D Roblox game style."
+            "'narrator_reaction' shows the narrator avatar reacting to the moment, "
+            "'situation_action' shows avatars and townspeople acting out the situation, "
+            "'town_setting' shows the town street, plaza or buildings in that situation, "
+            "'clue_closeup' shows a close-up of the key object or clue."
         )
     )
     scene_condition: str = Field(
@@ -60,8 +89,9 @@ class VisualBeat(BaseModel):
     )
     visual_prompt: str = Field(
         description=(
-            "3D Roblox game screenshot/render with blocky Roblox avatars, Roblox Brookhaven houses and roads, "
-            "bright 3D game colors, no text or watermarks."
+            "Plainly describe only the scene: who is there, where, what they do, the mood and the camera "
+            "angle. Do not mention art style, realism, photos or anime; the Roblox style is added automatically. "
+            "No text or letters in the picture."
         )
     )
 
@@ -69,7 +99,7 @@ class VisualBeat(BaseModel):
 class Scene(BaseModel):
     narration: str = Field(description="Fast-paced spoken storytelling line (13-16 words).")
     beats: list[VisualBeat] = Field(
-        description="2 distinct 3D Roblox visual beats matching the first half and second half of the narration."
+        description="2 distinct visual beats matching the first half and second half of the narration."
     )
 
 
@@ -83,7 +113,7 @@ class ShortEpisodePlan(BaseModel):
     description: str = Field(description="SEO YouTube Shorts description for the story.")
     tags: list[str] = Field(description="12 relevant Roblox animation tags.")
     scenes: list[Scene] = Field(
-        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute 3D Roblox story starting with 'In my town,'."
+        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute story starting with 'In my town,'."
     )
 
 
@@ -128,13 +158,13 @@ def get_youtube_service():
 
 def fetch_trending_roblox_topics(youtube) -> list[str]:
     try:
-        week_ago = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+        two_weeks_ago = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
         req = youtube.search().list(
             part="snippet",
             q="Roblox animation story in my town",
             type="video",
             order="viewCount",
-            publishedAfter=week_ago,
+            publishedAfter=two_weeks_ago,
             maxResults=8,
         )
         res = req.execute()
@@ -153,7 +183,55 @@ def _normalize_title_key(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def generate_short_script(trending_titles: list[str], past_entries: list[dict]) -> ShortEpisodePlan:
+def _word_count(text: str) -> int:
+    return len([w for w in text.split() if w])
+
+
+def safe_title(title: str) -> str:
+    """Return a title that ends with #Shorts and fits YouTube's 100 character limit."""
+    t = re.sub(r"\s+", " ", title).strip()
+    t = re.sub(r"\s*#shorts\s*$", "", t, flags=re.IGNORECASE).strip()
+    max_text = 100 - len(" #Shorts")
+    if len(t) > max_text:
+        t = t[:max_text].rsplit(" ", 1)[0].rstrip(" ,.-:;!?")
+    return f"{t} #Shorts"
+
+
+def repair_plan(plan: ShortEpisodePlan) -> ShortEpisodePlan:
+    """Fix small, safe problems automatically (capitalisation, #Shorts suffix, extra scenes)."""
+    title = plan.short_title.strip()
+    if title.lower().startswith("in my town"):
+        title = "In my town" + title[len("in my town"):]
+    plan.short_title = safe_title(title)
+
+    plan.scenes = plan.scenes[:NUM_SCENES]
+    if plan.scenes:
+        first = plan.scenes[0].narration.strip()
+        if first.lower().startswith("in my town,"):
+            first = "In my town," + first[len("in my town,"):]
+        else:
+            first = "In my town, " + (first[:1].lower() + first[1:] if first else "")
+        plan.scenes[0].narration = first.strip()
+    return plan
+
+
+def validate_plan(plan: ShortEpisodePlan) -> list[str]:
+    problems: list[str] = []
+    if not plan.short_title.startswith("In my town"):
+        problems.append('the title must start with "In my town"')
+    if len(plan.scenes) != NUM_SCENES:
+        problems.append(f"write exactly {NUM_SCENES} scenes (you wrote {len(plan.scenes)})")
+    total = sum(_word_count(s.narration) for s in plan.scenes)
+    if not MIN_WORDS_TOTAL <= total <= MAX_WORDS_TOTAL:
+        problems.append(
+            f"the narration totals {total} words; it must total about 370-430 words (13-16 per scene)"
+        )
+    return problems
+
+
+def generate_short_script(
+    trending_titles: list[str], past_entries: list[dict], notes: str = ""
+) -> ShortEpisodePlan:
     client = genai.Client(api_key=GEMINI_API_KEY)
     recent_history = past_entries[-50:]
     past_titles = [e["title"] for e in recent_history if e.get("title")]
@@ -166,56 +244,70 @@ def generate_short_script(trending_titles: list[str], past_entries: list[dict]) 
     Previously used titles (DO NOT REPEAT OR REPHRASE THESE): {json.dumps(past_titles)}
     Previously used story angles/plots (DO NOT REUSE THESE CONCEPTS, TWISTS, OR MAIN GIMMICKS): {json.dumps(past_angles)}
 
-    Create a completely fresh, original 2.0 to 2.6 minute 3D Roblox animation Short with a new premise and new twist.
+    Create a completely fresh, original 2.0 to 2.6 minute Roblox animation Short with a new premise and new twist.
     STRICT RULES:
-    1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end.
+    1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end. Keep it under 90 characters.
     2. `short_title` MUST be substantially different in wording and plot from every title in the forbidden list above.
     3. Scene 1's `narration` MUST start with: "In my town,"
-    4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
+    4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds.
     5. Every scene MUST have 2 `beats` matching the first half and second half of that scene's narration.
-    6. Every `visual_prompt` MUST be 3D Roblox game style with blocky Roblox avatars, Brookhaven-style town houses, roads, parks, and 3D game lighting — NEVER realistic human faces or anime/photorealistic people.
-    7. Regularly show the blocky 3D Roblox avatar reacting to events alongside blocky Roblox townspeople, Roblox town landmarks, and close-up clues matching the exact situation in the narration.
+    6. Every `visual_prompt` must plainly describe only what is happening: who, where, action, mood, camera angle. Characters are blocky Roblox avatars in a colorful Brookhaven-style town. Do NOT mention art styles, photos, realism, anime or cinema; the art style is added automatically. The main narrator's outfit is added automatically, so do not redescribe it.
+    7. Regularly show the narrator reacting to events alongside townspeople, town landmarks, and close-up clues matching the exact situation in the narration.
     8. Never put text, captions, or letters inside any `visual_prompt`.
     """
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
-    last_err = None
+    last_err: Exception | None = None
+    last_problems: list[str] = []
+    feedback = notes
 
     for model_name in models_to_try:
         for attempt in range(4):
             try:
-                extra_avoid = ""
-                if attempt > 0 and past_titles:
-                    extra_avoid = (
-                        f"\nIMPORTANT: Your previous attempt was too similar to an existing topic. "
-                        f"Pick a completely different central mystery/event than: {json.dumps(past_titles[-10:])}."
-                    )
+                extra = f"\nIMPORTANT FIXES FROM THE LAST ATTEMPT: {feedback}" if feedback else ""
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt + extra_avoid,
+                    contents=prompt + extra,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=ShortEpisodePlan,
                         temperature=0.95,
                     ),
                 )
-                plan = ShortEpisodePlan.model_validate_json(response.text)
-                key = _normalize_title_key(plan.short_title)
-                if key in seen_title_keys and attempt < 3:
-                    print(f"Duplicate title detected ('{plan.short_title}'), regenerating...")
-                    continue
-                return plan
+                plan = repair_plan(ShortEpisodePlan.model_validate_json(response.text))
+            except ValueError as e:
+                # Malformed or incomplete JSON from the model: just try again
+                last_err = e
+                feedback = "Return complete, valid JSON that matches the schema exactly."
+                print(f"Gemini {model_name} returned unusable JSON, retrying...")
+                continue
             except Exception as e:
                 last_err = e
                 err_str = str(e)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    print(f"Model {model_name} not available, trying the next model.")
+                    break
                 if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
                     wait_sec = 5 * (attempt + 1)
                     print(f"Gemini {model_name} busy ({err_str[:60]}), retrying in {wait_sec}s...")
                     time.sleep(wait_sec)
-                else:
-                    raise
+                    continue
+                raise
 
-    raise last_err
+            problems = validate_plan(plan)
+            if _normalize_title_key(plan.short_title) in seen_title_keys:
+                problems.append("the title repeats an old one; choose a completely different story")
+            if not problems:
+                return plan
+            last_problems = problems
+            feedback = "; ".join(problems)
+            if past_titles:
+                feedback += f". Avoid the central mystery of: {json.dumps(past_titles[-10:])}"
+            print(f"Script rejected ({model_name}, try {attempt + 1}): {problems}")
+
+    if last_problems:
+        raise RuntimeError(f"Could not get a valid script. Last problems: {last_problems}")
+    raise last_err or RuntimeError("Script generation failed")
 
 
 def _format_srt_ts(seconds: float) -> str:
@@ -227,6 +319,14 @@ def _format_srt_ts(seconds: float) -> str:
     secs = rem // 1000
     millis = rem % 1000
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _parse_srt_ts(text: str) -> float:
+    m = re.match(r"\s*(\d+):(\d+):(\d+)[,.](\d+)", text)
+    if not m:
+        return 0.0
+    h, mi, s, ms = m.groups()
+    return int(h) * 3600 + int(mi) * 60 + int(s) + int(ms.ljust(3, "0")[:3]) / 1000.0
 
 
 def _build_3word_srt_fallback(text: str, duration_sec: float) -> str:
@@ -274,6 +374,17 @@ def get_audio_duration(audio_path: str) -> float:
     return max(float(out), 1.5)
 
 
+def _make_communicate(text: str, voice_name: str):
+    # Newer edge-tts versions only send word timings if WordBoundary is requested.
+    # Older versions do not accept the argument, so fall back without it.
+    try:
+        return edge_tts.Communicate(
+            text, voice_name, rate=SPEECH_RATE, pitch=SPEECH_PITCH, boundary="WordBoundary"
+        )
+    except TypeError:
+        return edge_tts.Communicate(text, voice_name, rate=SPEECH_RATE, pitch=SPEECH_PITCH)
+
+
 async def generate_tts(text: str, mp3_path: str, srt_path: str):
     voices_to_try = [VOICE] + [v for v in FALLBACK_VOICES if v != VOICE]
     last_err = None
@@ -282,12 +393,7 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
         for attempt in range(3):
             word_events: list[tuple[float, float, str]] = []
             try:
-                communicate = edge_tts.Communicate(
-                    text,
-                    voice_name,
-                    rate=SPEECH_RATE,
-                    pitch=SPEECH_PITCH,
-                )
+                communicate = _make_communicate(text, voice_name)
                 with open(mp3_path, "wb") as f:
                     async for chunk in communicate.stream():
                         if chunk["type"] == "audio":
@@ -311,19 +417,18 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
             except Exception as e:
                 last_err = e
                 wait_sec = 2 * (attempt + 1)
-                print(f"TTS failed ({voice_name}, try {attempt + 1}): {e} — retrying in {wait_sec}s...")
+                print(f"TTS failed ({voice_name}, try {attempt + 1}): {e} - retrying in {wait_sec}s...")
                 await asyncio.sleep(wait_sec)
 
     raise RuntimeError(f"All TTS attempts failed: {last_err}")
-
-
 def _finalize_crisp_image(raw_path: str, out_path: str, width: int, height: int, condition_type: BeatCondition):
     with Image.open(raw_path) as im:
         rgb = im.convert("RGB")
         if rgb.width < 512 or rgb.height < 512:
             raise ValueError(f"Image resolution too small ({rgb.width}x{rgb.height})")
 
-        fitted = rgb.resize((width, height), Image.Resampling.LANCZOS)
+        # Crop to fill instead of stretching, so blocky characters keep their proportions
+        fitted = ImageOps.fit(rgb, (width, height), Image.Resampling.LANCZOS, centering=(0.5, 0.5))
         fitted = fitted.filter(ImageFilter.UnsharpMask(radius=1.0, percent=115, threshold=2))
 
         if condition_type == "clue_closeup":
@@ -373,25 +478,36 @@ def _draw_roblox_fallback_scene(out_path: str, width: int, height: int, seed_idx
 def _generate_via_pollinations(
     prompt: str, out_path: str, width: int, height: int, seed: int, condition_type: BeatCondition
 ) -> bool:
-    try:
-        encoded = urllib.parse.quote(prompt)
-        gen_w, gen_h = 768, 1344
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width={gen_w}&height={gen_h}&seed={seed}&nologo=true"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        tmp_path = f"{out_path}.raw"
-        with urllib.request.urlopen(req, timeout=40) as resp:
-            data = resp.read()
-        if len(data) < 8000:
-            return False
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-        _finalize_crisp_image(tmp_path, out_path, width, height, condition_type)
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        return True
-    except Exception as e:
-        print(f"Pollinations image failed: {e}")
-        return False
+    tmp_path = f"{out_path}.raw"
+    for attempt in range(2):
+        try:
+            encoded = urllib.parse.quote(prompt)
+            url = (
+                f"https://image.pollinations.ai/prompt/{encoded}"
+                f"?width=768&height=1344&seed={seed + attempt}&nologo=true"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+            if len(data) < 8000:
+                raise ValueError("Pollinations returned a tiny response")
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+            _finalize_crisp_image(tmp_path, out_path, width, height, condition_type)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return True
+        except Exception as e:
+            print(f"Pollinations image failed (try {attempt + 1}): {e}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            time.sleep(4 * (attempt + 1))
+    return False
+
+
+def _clean_visual_text(text: str) -> str:
+    cleaned = BAD_STYLE_WORDS.sub("", text)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" ,.")
 
 
 def generate_beat_image(
@@ -401,68 +517,68 @@ def generate_beat_image(
     width: int,
     height: int,
     seed_idx: int,
-):
+) -> str:
+    """Create one beat image. Returns which source made it: hf, pollinations or fallback."""
+    situation = _clean_visual_text(beat.scene_condition)
+    action = _clean_visual_text(beat.visual_prompt)
     condition_framing = {
-        "narrator_reaction": (
-            f"medium shot of {ROBLOX_AVATAR} reacting with expressive blocky Roblox face while {beat.scene_condition}"
-        ),
-        "situation_action": (
-            f"3D Roblox game scene showing {ROBLOX_AVATAR} and blocky Roblox avatars during {beat.scene_condition}"
-        ),
-        "town_setting": (
-            f"wide 3D Roblox Brookhaven town street with colorful blocky buildings, trees, and {ROBLOX_AVATAR} during {beat.scene_condition}"
-        ),
-        "clue_closeup": (
-            f"close-up 3D Roblox game view on the key clue or object tied to {beat.scene_condition} with {ROBLOX_AVATAR}"
-        ),
+        "narrator_reaction": f"medium shot of {ROBLOX_AVATAR} with an expressive face, {situation}",
+        "situation_action": f"{ROBLOX_AVATAR} and other blocky townspeople, {situation}",
+        "town_setting": f"wide shot of the colorful blocky town street with {ROBLOX_AVATAR}, {situation}",
+        "clue_closeup": f"close-up of the key object, {situation}, {ROBLOX_AVATAR} nearby",
     }[beat.condition_type]
 
-    full_prompt = (
-        f"Roblox 3D render, blocky Roblox avatar rig, {condition_framing}, {beat.visual_prompt}, "
-        "Roblox Brookhaven town environment, smooth plastic 3D game parts, bright lighting, "
-        "no text, no captions, no watermarks, no realistic human faces"
-    )
+    full_prompt = f"{STYLE_PREFIX}. {condition_framing}. {action}."
+
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
         "stabilityai/sdxl-turbo",
     ]
 
-    generated = False
-    for model_name in image_models:
-        for attempt in range(2):
-            tmp_hf = f"{out_path}.hf.png"
-            try:
-                img = hf_client.text_to_image(
-                    full_prompt,
-                    model=model_name,
-                    width=768,
-                    height=1344,
-                )
-                img.save(tmp_hf)
-                _finalize_crisp_image(tmp_hf, out_path, width, height, beat.condition_type)
-                if os.path.exists(tmp_hf):
-                    os.remove(tmp_hf)
-                generated = True
+    if not HF_STATE["disabled"]:
+        for model_name in image_models:
+            for attempt in range(2):
+                tmp_hf = f"{out_path}.hf.png"
+                try:
+                    img = hf_client.text_to_image(
+                        full_prompt,
+                        model=model_name,
+                        width=768,
+                        height=1344,
+                    )
+                    img.save(tmp_hf)
+                    _finalize_crisp_image(tmp_hf, out_path, width, height, beat.condition_type)
+                    if os.path.exists(tmp_hf):
+                        os.remove(tmp_hf)
+                    IMAGE_STATS["hf"] += 1
+                    return "hf"
+                except Exception as e:
+                    if os.path.exists(tmp_hf):
+                        os.remove(tmp_hf)
+                    msg = str(e)
+                    print(f"HF attempt failed ({model_name}, try {attempt + 1}): {msg[:160]}")
+                    if "402" in msg or "Payment Required" in msg or "depleted" in msg.lower():
+                        HF_STATE["disabled"] = True
+                        print("HF credits look used up; skipping HF for the rest of this run.")
+                        break
+                    time.sleep(2 * (attempt + 1))
+            if HF_STATE["disabled"]:
                 break
-            except Exception as e:
-                if os.path.exists(tmp_hf):
-                    os.remove(tmp_hf)
-                print(f"HF attempt failed ({model_name}, try {attempt + 1}): {e}")
-                time.sleep(2 * (attempt + 1))
-        if generated:
-            break
 
-    if not generated and _generate_via_pollinations(
+    if _generate_via_pollinations(
         full_prompt, out_path, width, height, seed=3000 + seed_idx * 43, condition_type=beat.condition_type
     ):
-        generated = True
+        IMAGE_STATS["pollinations"] += 1
+        return "pollinations"
 
-    if not generated:
-        print(f"WARNING: Image providers failed for {out_path}; drawing Roblox scene fallback.")
-        _draw_roblox_fallback_scene(out_path, width, height, seed_idx)
+    print(f"WARNING: Image providers failed for {out_path}; drawing Roblox scene fallback.")
+    _draw_roblox_fallback_scene(out_path, width, height, seed_idx)
+    IMAGE_STATS["fallback"] += 1
+    return "fallback"
 
 
 def _get_beat_motion_expr(condition_type: BeatCondition, beat_idx: int, frames: int) -> str:
+    # Zoom never goes above 1.16 so the picture does not turn pixelated
     f_denom = max(frames - 1, 1)
     if condition_type == "clue_closeup":
         return f"zoom='1.04+0.12*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.44-(ih/zoom*0.44)'"
@@ -472,50 +588,50 @@ def _get_beat_motion_expr(condition_type: BeatCondition, beat_idx: int, frames: 
         return f"zoom='1.12':x='(iw-iw/zoom)*(0.2+0.6*(on/{f_denom}))':y='ih*0.38-(ih/zoom*0.38)'"
     if condition_type == "town_setting":
         if beat_idx % 2 == 0:
-             return f"zoom='1.12':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
-        return f"zoom='1.15-0.10*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    return f"zoom='1.12':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*(0.72-0.22*(on/{f_denom}))'"
+            return f"zoom='1.12':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)*0.5'"
+        return f"zoom='1.12':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*0.5'"
+    # situation_action: slow pull-back
+    return f"zoom='1.16-0.12*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
 
 
-def _slice_srt_for_window(src_srt: str, dst_srt: str, start_s: float, end_s: float):
-    if not os.path.exists(src_srt):
-        return
-    with open(src_srt, "r", encoding="utf-8") as f:
-        raw = f.read()
-
-    pattern = re.compile(
-        r"(\d+)\s*\n(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*\n(.*?)(?=\n\s*\n|\Z)",
-        re.DOTALL,
-    )
-
-    def to_sec(h, m, s, ms):
-        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
-
-    blocks = []
-    cue_num = 1
-    for match in pattern.finditer(raw):
-        c_start = to_sec(match.group(2), match.group(3), match.group(4), match.group(5))
-        c_end = to_sec(match.group(6), match.group(7), match.group(8), match.group(9))
-        text = match.group(10).strip()
-        if not text or c_end <= start_s or c_start >= end_s:
-            continue
-        rel_start = max(c_start - start_s, 0.0)
-        rel_end = min(c_end - start_s, max(end_s - start_s, 0.1))
-        if rel_end - rel_start < 0.12:
-            rel_end = min(rel_start + 0.18, max(end_s - start_s, rel_start + 0.18))
-        blocks.append(f"{cue_num}\n{_format_srt_ts(rel_start)} --> {_format_srt_ts(rel_end)}\n{text}\n")
-        cue_num += 1
-
-    with open(dst_srt, "w", encoding="utf-8") as f:
-        f.write("\n".join(blocks) + ("\n" if blocks else ""))
-
-
-def _trim_audio_segment(src_mp3: str, dst_m4a: str, start_s: float, duration_s: float):
+def _trim_audio_segment(src_audio: str, dst_m4a: str, start_sec: float, dur_sec: float):
+    # .m4a with faststart so ffprobe can read the duration reliably
     cmd = [
-        "ffmpeg", "-y", "-ss", f"{start_s:.3f}", "-t", f"{duration_s:.3f}",
-        "-i", src_mp3, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst_m4a,
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", f"{start_sec:.3f}", "-t", f"{dur_sec:.3f}", "-i", src_audio,
+        "-vn", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst_m4a,
     ]
     subprocess.run(cmd, check=True)
+
+
+def _slice_srt_for_window(src_srt: str, dst_srt: str, w_start: float, w_end: float):
+    """Keep the caption cues that START inside the window, shifted so the window begins at 0."""
+    try:
+        with open(src_srt, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        raw = ""
+
+    blocks = []
+    idx = 1
+    for block in re.split(r"\n\s*\n", raw.strip()):
+        lines = block.strip().splitlines()
+        if len(lines) < 3 or "-->" not in lines[1]:
+            continue
+        start_txt, end_txt = [p.strip() for p in lines[1].split("-->", 1)]
+        start = _parse_srt_ts(start_txt)
+        end = _parse_srt_ts(end_txt)
+        if not (w_start <= start < w_end):
+            continue
+        new_start = start - w_start
+        new_end = max(min(end, w_end) - w_start, new_start + 0.12)
+        text = " ".join(line.strip() for line in lines[2:])
+        blocks.append(f"{idx}\n{_format_srt_ts(new_start)} --> {_format_srt_ts(new_end)}\n{text}\n")
+        idx += 1
+
+    with open(dst_srt, "w", encoding="utf-8") as f:
+        f.write("\n".join(blocks))
+
 
 def build_beat_clip(
     img_path: str,
@@ -537,45 +653,49 @@ def build_beat_clip(
         "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=140"
     )
     has_subs = os.path.exists(seg_srt_path) and os.path.getsize(seg_srt_path) > 10
-    vf_base = f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps={FPS},format=yuv420p"
-    vf_with_subs = f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
+    vf_base = (
+        f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps={FPS},"
+        "format=yuv420p"
+    )
+    vf_with_subs = (
+        f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
+    )
 
-    cmd = [
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_audio_path,
-        "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
-    ]
-    try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError:
-        fallback_cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_audio_path,
-            "-vf", vf_base, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+    def _cmd(vf: str) -> list[str]:
+        return [
+            "ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-i", img_path, "-i", seg_audio_path,
+            "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
         ]
-        subprocess.run(fallback_cmd, check=True)
+
+    try:
+        subprocess.run(_cmd(vf_with_subs), check=True)
+    except subprocess.CalledProcessError:
+        print(f"Subtitle render failed for {clip_path}; building without captions.")
+        subprocess.run(_cmd(vf_base), check=True)
 
 
-def concat_clips(clip_paths: list[str], output_mp4: str, max_seconds: float = 162.0):
+def concat_clips(clip_paths: list[str], output_mp4: str, max_seconds: float = MAX_TOTAL_SEC):
     list_file = f"{output_mp4}.txt"
     with open(list_file, "w", encoding="utf-8") as f:
         for p in clip_paths:
             f.write(f"file '{os.path.abspath(p)}'\n")
     cmd = [
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+        "ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list_file,
         "-t", str(max_seconds),
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", output_mp4,
+        "-c:a", "aac", "-movflags", "+faststart", output_mp4,
     ]
     subprocess.run(cmd, check=True)
 
 
 def upload_video(youtube, video_path: str, title: str, description: str, tags: list[str]):
+    clean_tags = [t.strip() for t in tags if t and t.strip()][:15]
     body = {
         "snippet": {
-            "title": title[:100],
+            "title": safe_title(title),
             "description": description,
-            "tags": tags,
+            "tags": clean_tags,
             "categoryId": "20",
         },
         "status": {
@@ -594,25 +714,36 @@ def upload_video(youtube, video_path: str, title: str, description: str, tags: l
     return video_id
 
 
-async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out_mp4: str):
+async def synthesize_all_audio(scenes: list[Scene]) -> list[dict]:
+    """Make the voice for every scene first, so we know the real runtime before spending image credits."""
     os.makedirs("work", exist_ok=True)
+    items = []
+    for i, scene in enumerate(scenes):
+        mp3 = f"work/scene_{i}_full.mp3"
+        srt = f"work/scene_{i}_full.srt"
+        await generate_tts(scene.narration, mp3, srt)
+        items.append({"mp3": mp3, "srt": srt, "dur": get_audio_duration(mp3)})
+        await asyncio.sleep(0.3)
+    return items
+
+
+async def build_daily_short(
+    scenes: list[Scene], audio_items: list[dict], hf_client: InferenceClient, out_mp4: str
+):
     width, height = 720, 1280
     clips = []
     beat_counter = 0
 
-    for i, scene in enumerate(scenes):
-        full_mp3 = f"work/scene_{i}_full.mp3"
-        full_srt = f"work/scene_{i}_full.srt"
-        await generate_tts(scene.narration, full_mp3, full_srt)
-        total_dur = get_audio_duration(full_mp3)
+    for i, (scene, audio) in enumerate(zip(scenes, audio_items)):
+        full_mp3, full_srt, total_dur = audio["mp3"], audio["srt"], audio["dur"]
 
-        beats = scene.beats[:2] if scene.beats else []
+        beats = list(scene.beats[:2]) if scene.beats else []
         while len(beats) < 2:
             beats.append(
                 VisualBeat(
                     condition_type="narrator_reaction",
                     scene_condition=scene.narration,
-                    visual_prompt=f"{ROBLOX_AVATAR} in the 3D Roblox town while {scene.narration}",
+                    visual_prompt=f"the narrator in the town while {scene.narration}",
                 )
             )
 
@@ -629,13 +760,18 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
             _trim_audio_segment(full_mp3, seg_m4a, w_start, seg_dur)
             _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
             generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
+            if IMAGE_STATS["fallback"] > MAX_FALLBACK_IMAGES:
+                raise RuntimeError(
+                    f"{IMAGE_STATS['fallback']} images fell back to plain drawings "
+                    f"(limit {MAX_FALLBACK_IMAGES}); stopping before upload. Stats: {IMAGE_STATS}"
+                )
             build_beat_clip(png, seg_m4a, seg_srt, mp4, width, height, beat.condition_type, beat_counter)
             clips.append(mp4)
             beat_counter += 1
 
         await asyncio.sleep(0.5)
 
-    concat_clips(clips, out_mp4, max_seconds=162.0)
+    concat_clips(clips, out_mp4, max_seconds=MAX_TOTAL_SEC)
 
 
 async def main():
@@ -644,10 +780,39 @@ async def main():
     hf_client = InferenceClient(token=HF_TOKEN)
 
     trending = fetch_trending_roblox_topics(youtube)
-    plan = generate_short_script(trending, history)
-    print("Generated Daily Short:", plan.short_title)
 
-    await build_daily_short(plan.scenes, hf_client, "short_today.mp4")
+    plan = None
+    audio_items: list[dict] = []
+    notes = ""
+    for plan_try in range(3):
+        candidate = generate_short_script(trending, history, notes)
+        print("Generated script:", candidate.short_title)
+        items = await synthesize_all_audio(candidate.scenes)
+        total = sum(item["dur"] for item in items)
+        print(f"Narration length: {total:.1f}s")
+        if MIN_TOTAL_SEC <= total <= MAX_TOTAL_SEC:
+            plan, audio_items = candidate, items
+            break
+        if total > MAX_TOTAL_SEC:
+            notes = (
+                f"The last script was {total:.0f} seconds when spoken, which is too long. "
+                "Make every scene 13-14 words."
+            )
+        else:
+            notes = (
+                f"The last script was only {total:.0f} seconds when spoken, which is too short. "
+                "Make every scene 15-16 words."
+            )
+
+    if plan is None:
+        raise RuntimeError("Could not get narration between 120 and 162 seconds; nothing was uploaded.")
+
+    await build_daily_short(plan.scenes, audio_items, hf_client, "short_today.mp4")
+    print("Image sources used:", IMAGE_STATS)
+
+    final_len = get_audio_duration("short_today.mp4")
+    if not (MIN_TOTAL_SEC - 1 <= final_len <= MAX_TOTAL_SEC + 1):
+        raise RuntimeError(f"Final video is {final_len:.1f}s, outside 120-162s; nothing was uploaded.")
 
     short_desc = f"{plan.description}\n\n#Shorts #Roblox #RobloxStory #InMyTown"
     upload_video(
@@ -660,9 +825,9 @@ async def main():
 
     history.append({"title": plan.short_title, "angle": plan.story_angle})
     save_history(history)
-    print("Updated history.json with new topic. Make sure your GitHub workflow commits history.json!")
+    print("Updated history.json; the workflow step commits it.")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
+
