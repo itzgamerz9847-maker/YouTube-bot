@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: daily-roblox
+  cancel-in-progress: false
+
 jobs:
   generate-and-upload:
     runs-on: ubuntu-latest
@@ -21,13 +25,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-dejavu-core
           pip install -r requirements.txt
-      - name: Generate and Upload Long + Short Videos
+      - name: Generate and upload Short
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: python main.py
       - name: Save updated story history
         run: |
@@ -35,5 +41,5 @@ jobs:
           git config user.email "actions@github.com"
           git add history.json
           git commit -m "Log today's In My Town episode" || exit 0
+          git pull --rebase
           git push
-          
