@@ -16,7 +16,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from huggingface_hub import InferenceClient
-from PIL import Image, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -36,23 +36,32 @@ SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
 FPS = 25
 
-ShotKind = Literal["character", "town_center", "location", "highlight_clue"]
+# Consistent narrator identity so the person telling the voiceover stays recognizable across scenes
+NARRATOR_PERSONA = (
+    "a young adult male narrator with messy dark hair, a casual dark jacket and white shirt, "
+    "expressive face and gestures as if telling the story to the viewer"
+)
+
+BeatCondition = Literal["narrator_reaction", "situation_action", "town_setting", "clue_closeup"]
 
 
 class VisualBeat(BaseModel):
-    shot_type: ShotKind = Field(
+    condition_type: BeatCondition = Field(
         description=(
-            "Use 'character' for main Roblox characters & townspeople, 'town_center' for bustling town square/streets, "
-            "'location' for specific buildings/places, or 'highlight_clue' for spotlighting an important object/detail."
+            "Match the exact situation in this half of the narration: "
+            "'narrator_reaction' shows the narrator speaking/reacting to the moment, "
+            "'situation_action' shows people and events acting out the condition, "
+            "'town_setting' shows the town street/plaza/building in that condition, "
+            "'clue_closeup' shows a detailed close-up of the key object or clue."
         )
     )
-    focus_subject: str = Field(
-        description="Exact character(s), townspeople, town landmark, or highlighted item visible in this cut."
+    scene_condition: str = Field(
+        description="What is happening right now in this beat (weather, mood, action, danger, discovery)."
     )
     visual_prompt: str = Field(
         description=(
-            "Detailed 3D Roblox animation frame with clear blocky Roblox characters, expressive faces, "
-            "and rich town environment details. No text or watermarks."
+            "Detailed, crisp stylized 3D animated film frame (Pixar/modern animated movie look, NOT Roblox, NOT blocky). "
+            "Must include the narrator character or relevant people and exact environment for this beat. No text or watermarks."
         )
     )
 
@@ -60,7 +69,7 @@ class VisualBeat(BaseModel):
 class Scene(BaseModel):
     narration: str = Field(description="Fast-paced spoken storytelling line (13-16 words).")
     beats: list[VisualBeat] = Field(
-        description="2 distinct visual beats for this scene: first half and second half of the narration."
+        description="2 distinct visual beats matching the first half and second half of the narration."
     )
 
 
@@ -72,9 +81,9 @@ class ShortEpisodePlan(BaseModel):
         description="Short summary (10-15 words) of this story's unique premise, setting, and twist."
     )
     description: str = Field(description="SEO YouTube Shorts description for the story.")
-    tags: list[str] = Field(description="12 relevant Roblox animation tags.")
+    tags: list[str] = Field(description="12 relevant animated story tags.")
     scenes: list[Scene] = Field(
-        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute Roblox story starting with 'In my town,'."
+        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute animated story starting with 'In my town,'."
     )
 
 
@@ -122,7 +131,7 @@ def fetch_trending_roblox_topics(youtube) -> list[str]:
         week_ago = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
         req = youtube.search().list(
             part="snippet",
-            q="Roblox animation story in my town",
+            q="animated story in my town mystery",
             type="video",
             order="viewCount",
             publishedAfter=week_ago,
@@ -133,8 +142,8 @@ def fetch_trending_roblox_topics(youtube) -> list[str]:
     except Exception as e:
         print("Topic search fallback:", e)
         return [
-            "In my town everyone has a secret Roblox power",
-            "In my town nobody goes outside after midnight",
+            "In my town the clocks strike thirteen at midnight",
+            "In my town every mirror shows tomorrow",
         ]
 
 
@@ -152,23 +161,21 @@ def generate_short_script(trending_titles: list[str], past_entries: list[dict]) 
     seen_title_keys = {_normalize_title_key(t) for t in past_titles if t}
 
     prompt = f"""
-    You are a viral Roblox animation YouTube Shorts storyteller.
-    Trending Roblox video titles right now: {json.dumps(trending_titles)}
+    You are a viral animated storytelling YouTube Shorts creator.
+    Trending story titles right now: {json.dumps(trending_titles)}
     Previously used titles (DO NOT REPEAT OR REPHRASE THESE): {json.dumps(past_titles)}
     Previously used story angles/plots (DO NOT REUSE THESE CONCEPTS, TWISTS, OR MAIN GIMMICKS): {json.dumps(past_angles)}
 
-    Create a completely fresh, original 2.0 to 2.6 minute Roblox animation Short with a new premise, new characters, and new twist.
+    Create a completely fresh, original 2.0 to 2.6 minute animated story Short with a new premise and new twist.
     STRICT RULES:
     1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end.
     2. `short_title` MUST be substantially different in wording and plot from every title in the forbidden list above.
     3. Scene 1's `narration` MUST start with: "In my town,"
     4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
-    5. Every scene MUST have exactly 2 `beats` (beat 1 for the first half of the line, beat 2 for the second half).
-    6. Across the story, actively feature:
-       - Main blocky Roblox characters with distinct outfits/hair/expressions and nearby townspeople reacting in the scene.
-       - The bustling town center (fountain/plaza, shops, town street, cars, trees) and specific town locations mentioned in the story.
-       - `highlight_clue` shots that focus closely on key objects, glowing clues, locked doors, or important details being talked about.
-    7. Every `visual_prompt` must describe a vivid 3D Roblox animation render with visible characters/town details and zero text or words in the image.
+    5. Every scene MUST have 2 `beats` matching the first half and second half of that scene's narration.
+    6. Visual style is smooth 3D feature-animation (like modern animated movies)—NEVER Roblox, NEVER blocky/lego/voxel characters.
+    7. Regularly show the narrator character speaking/reacting to the events alongside townspeople, town locations (square, streets, shops, homes), and close-ups of key clues matching the exact condition of the narration.
+    8. Never put text, captions, or letters inside any `visual_prompt`.
     """
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
@@ -310,59 +317,76 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
     raise RuntimeError(f"All TTS attempts failed: {last_err}")
 
 
-def _enhance_beat_visual(img_path: str, shot_type: ShotKind):
-    with Image.open(img_path) as im:
+def _finalize_crisp_image(raw_path: str, out_path: str, width: int, height: int, condition_type: BeatCondition):
+    with Image.open(raw_path) as im:
         rgb = im.convert("RGB")
-        if shot_type == "highlight_clue":
-            rgb = ImageEnhance.Contrast(rgb).enhance(1.18)
-            rgb = ImageEnhance.Color(rgb).enhance(1.22)
-        elif shot_type == "character":
-            rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
-            rgb = ImageEnhance.Color(rgb).enhance(1.12)
-        rgb.save(img_path)
+        # Reject tiny or low-res outputs that would pixelate when zoomed
+        if rgb.width < 512 or rgb.height < 512:
+            raise ValueError(f"Image resolution too small ({rgb.width}x{rgb.height})")
+
+        # Scale cleanly to target dimensions and sharpen slightly so details stay crisp
+        fitted = rgb.resize((width, height), Image.Resampling.LANCZOS)
+        fitted = fitted.filter(ImageFilter.UnsharpMask(radius=1.0, percent=115, threshold=2))
+
+        if condition_type == "clue_closeup":
+            fitted = ImageEnhance.Contrast(fitted).enhance(1.14)
+            fitted = ImageEnhance.Color(fitted).enhance(1.16)
+        elif condition_type == "narrator_reaction":
+            fitted = ImageEnhance.Contrast(fitted).enhance(1.06)
+
+        fitted.save(out_path, "PNG", optimize=True)
 
 
-def _draw_rich_fallback_scene(out_path: str, width: int, height: int, seed_idx: int):
-    img = Image.new("RGB", (width, height), color=(42, 96, 168))
+def _draw_crisp_fallback_scene(out_path: str, width: int, height: int, seed_idx: int, beat: VisualBeat):
+    # High-res multi-layered scene without pixelation or blocky Roblox shapes
+    canvas_w, canvas_h = width * 2, height * 2
+    img = Image.new("RGB", (canvas_w, canvas_h), color=(34, 72, 138))
     draw = ImageDraw.Draw(img)
-    # Sky gradient bands & sun
-    draw.rectangle([(0, 0), (width, int(height * 0.52))], fill=(58, 128, 214))
-    draw.ellipse([(int(width * 0.72), int(height * 0.08)), (int(width * 0.88), int(height * 0.18))], fill=(255, 225, 90))
-    # Town buildings along horizon
-    colors = [(220, 95, 85), (90, 165, 225), (235, 185, 70), (140, 110, 200)]
+
+    # Sky & warm sun/glow
+    draw.rectangle([(0, 0), (canvas_w, int(canvas_h * 0.56))], fill=(46, 104, 186))
+    sun_x, sun_y = int(canvas_w * 0.78), int(canvas_h * 0.14)
+    draw.ellipse([(sun_x - 140, sun_y - 140), (sun_x + 140, sun_y + 140)], fill=(255, 214, 92))
+
+    # Town buildings & hills
+    draw.ellipse([(-200, int(canvas_h * 0.45)), (canvas_w + 200, int(canvas_h * 0.72))], fill=(52, 128, 86))
+    b_colors = [(198, 92, 78), (82, 146, 204), (218, 168, 76), (132, 98, 178)]
     for b in range(4):
-        bx0 = int(width * (0.04 + b * 0.23))
-        bx1 = bx0 + int(width * 0.19)
-        by0 = int(height * (0.34 + ((b + seed_idx) % 2) * 0.04))
-        by1 = int(height * 0.56)
-        draw.rectangle([(bx0, by0), (bx1, by1)], fill=colors[(b + seed_idx) % len(colors)])
-    # Grass & road
-    draw.rectangle([(0, int(height * 0.55)), (width, height)], fill=(68, 156, 86))
-    draw.rectangle([(0, int(height * 0.66)), (width, int(height * 0.84))], fill=(52, 56, 68))
-    # Blocky character silhouettes
-    for c_idx, cx_ratio in enumerate([0.34, 0.62]):
-        cx = int(width * cx_ratio)
-        draw.rectangle([(cx - 18, int(height * 0.54)), (cx + 18, int(height * 0.60))], fill=(250, 204, 150))
-        draw.rectangle([(cx - 24, int(height * 0.60)), (cx + 24, int(height * 0.72))], fill=(55, 130, 235) if c_idx == 0 else (235, 80, 95))
-        draw.rectangle([(cx - 22, int(height * 0.72)), (cx - 2, int(height * 0.82))], fill=(40, 45, 65))
-        draw.rectangle([(cx + 2, int(height * 0.72)), (cx + 22, int(height * 0.82))], fill=(40, 45, 65))
-    img.save(out_path)
+        x0 = int(canvas_w * (0.06 + b * 0.23))
+        x1 = x0 + int(canvas_w * 0.18)
+        y0 = int(canvas_h * (0.34 + ((b + seed_idx) % 2) * 0.03))
+        y1 = int(canvas_h * 0.54)
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=24, fill=b_colors[(b + seed_idx) % len(b_colors)])
+
+    # Street & foreground
+    draw.rectangle([(0, int(canvas_h * 0.58)), (canvas_w, canvas_h)], fill=(44, 48, 60))
+    draw.rectangle([(0, int(canvas_h * 0.62)), (canvas_w, int(canvas_h * 0.78))], fill=(62, 68, 82))
+
+    # Smooth-proportioned narrator character figure in foreground
+    nx = int(canvas_w * 0.35)
+    ny_head = int(canvas_h * 0.49)
+    draw.ellipse([(nx - 68, ny_head - 78), (nx + 68, ny_head + 68)], fill=(242, 194, 152))
+    draw.pieslice([(nx - 72, ny_head - 92), (nx + 72, ny_head + 12)], start=180, end=360, fill=(36, 32, 42))
+    draw.rounded_rectangle([(nx - 95, ny_head + 68), (nx + 95, ny_head + 250)], radius=36, fill=(42, 56, 84))
+
+    final_img = img.resize((width, height), Image.Resampling.LANCZOS)
+    final_img.save(out_path, "PNG", optimize=True)
 
 
-def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: int, seed: int) -> bool:
+def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: int, seed: int, condition_type: BeatCondition) -> bool:
     try:
         encoded = urllib.parse.quote(prompt)
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&seed={seed}&nologo=true"
+        gen_w, gen_h = 768, 1344
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width={gen_w}&height={gen_h}&seed={seed}&nologo=true"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         tmp_path = f"{out_path}.raw"
-        with urllib.request.urlopen(req, timeout=35) as resp:
+        with urllib.request.urlopen(req, timeout=40) as resp:
             data = resp.read()
-        if len(data) < 4000:
+        if len(data) < 8000:
             return False
         with open(tmp_path, "wb") as f:
             f.write(data)
-        with Image.open(tmp_path) as im:
-            im.convert("RGB").resize((width, height), Image.LANCZOS).save(out_path)
+        _finalize_crisp_image(tmp_path, out_path, width, height, condition_type)
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         return True
@@ -379,16 +403,28 @@ def generate_beat_image(
     height: int,
     seed_idx: int,
 ):
-    framing_hint = {
-        "character": "medium shot centering blocky Roblox characters and nearby townspeople with clear faces and body poses",
-        "town_center": "wide dynamic shot of the bustling Roblox town center, plaza, shops, street, and surrounding townspeople",
-        "location": "clear establishing 3D Roblox view of the story setting and town buildings with characters present",
-        "highlight_clue": "dramatic close-up focus on the key object or clue held or noticed by a blocky Roblox character, dramatic rim light",
-    }[beat.shot_type]
+    condition_framing = {
+        "narrator_reaction": (
+            f"medium close-up of {NARRATOR_PERSONA} speaking directly with expressive emotion while reacting to "
+            f"{beat.scene_condition}"
+        ),
+        "situation_action": (
+            f"dynamic animated scene showing {NARRATOR_PERSONA} and local townspeople experiencing {beat.scene_condition}"
+        ),
+        "town_setting": (
+            f"wide cinematic animated view of the town streets, shops, and buildings during {beat.scene_condition}, "
+            f"with {NARRATOR_PERSONA} visible in the scene"
+        ),
+        "clue_closeup": (
+            f"sharp cinematic close-up on the key clue or object tied to {beat.scene_condition}, "
+            f"with {NARRATOR_PERSONA} beside or examining it"
+        ),
+    }[beat.condition_type]
 
     full_prompt = (
-        f"3D Roblox animation movie frame, {framing_hint}, {beat.focus_subject}, {beat.visual_prompt}, "
-        "blocky Roblox avatar characters, vibrant 3D town setting, cinematic lighting, no text, no captions, no watermark"
+        f"high-detail 3D animated feature film frame, {condition_framing}, {beat.visual_prompt}, "
+        "smooth sculpted characters, rich lighting, crisp textures, Pixar-inspired animated movie quality, "
+        "no text, no subtitles, no watermarks, not Roblox, not blocky"
     )
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
@@ -398,45 +434,52 @@ def generate_beat_image(
     generated = False
     for model_name in image_models:
         for attempt in range(2):
+            tmp_hf = f"{out_path}.hf.png"
             try:
                 img = hf_client.text_to_image(
                     full_prompt,
                     model=model_name,
-                    width=width,
-                    height=height,
+                    width=768,
+                    height=1344,
                 )
-                img.save(out_path)
+                img.save(tmp_hf)
+                _finalize_crisp_image(tmp_hf, out_path, width, height, beat.condition_type)
+                if os.path.exists(tmp_hf):
+                    os.remove(tmp_hf)
                 generated = True
                 break
             except Exception as e:
+                if os.path.exists(tmp_hf):
+                    os.remove(tmp_hf)
                 print(f"HF attempt failed ({model_name}, try {attempt + 1}): {e}")
                 time.sleep(2 * (attempt + 1))
         if generated:
             break
 
-    if not generated and _generate_via_pollinations(full_prompt, out_path, width, height, seed=2000 + seed_idx * 41):
+    if not generated and _generate_via_pollinations(
+        full_prompt, out_path, width, height, seed=3000 + seed_idx * 43, condition_type=beat.condition_type
+    ):
         generated = True
 
     if not generated:
-        print(f"WARNING: Image providers failed for {out_path}; drawing town scene fallback.")
-        _draw_rich_fallback_scene(out_path, width, height, seed_idx)
-    else:
-        _enhance_beat_visual(out_path, beat.shot_type)
+        print(f"WARNING: Image providers failed for {out_path}; drawing high-res scene fallback.")
+        _draw_crisp_fallback_scene(out_path, width, height, seed_idx, beat)
 
 
-def _get_beat_motion_expr(shot_type: ShotKind, beat_idx: int, frames: int) -> str:
+def _get_beat_motion_expr(condition_type: BeatCondition, beat_idx: int, frames: int) -> str:
     f_denom = max(frames - 1, 1)
-    if shot_type == "highlight_clue":
-        return f"zoom='1.08+0.26*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
-    if shot_type == "character":
+    # Keep zoom modest (<= 1.16x) so images never look stretched or pixelated
+    if condition_type == "clue_closeup":
+        return f"zoom='1.04+0.12*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.44-(ih/zoom*0.44)'"
+    if condition_type == "narrator_reaction":
         if beat_idx % 2 == 0:
-            return f"zoom='1.05+0.20*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.38-(ih/zoom*0.38)'"
-        return f"zoom='1.18':x='(iw-iw/zoom)*(0.15+0.70*(on/{f_denom}))':y='ih*0.38-(ih/zoom*0.38)'"
-    if shot_type == "town_center":
+            return f"zoom='1.03+0.10*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.38-(ih/zoom*0.38)'"
+        return f"zoom='1.12':x='(iw-iw/zoom)*(0.2+0.6*(on/{f_denom}))':y='ih*0.38-(ih/zoom*0.38)'"
+    if condition_type == "town_setting":
         if beat_idx % 2 == 0:
-            return f"zoom='1.16':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
-        return f"zoom='1.24-0.18*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    return f"zoom='1.17':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*(0.75-0.25*(on/{f_denom}))'"
+            return f"zoom='1.12':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
+        return f"zoom='1.15-0.10*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    return f"zoom='1.12':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*(0.72-0.22*(on/{f_denom}))'"
 
 
 def _slice_srt_for_window(src_srt: str, dst_srt: str, start_s: float, end_s: float):
@@ -479,6 +522,7 @@ def _trim_audio_segment(src_mp3: str, dst_mp3: str, start_s: float, duration_s: 
     ]
     subprocess.run(cmd, check=True)
 
+
 def build_beat_clip(
     img_path: str,
     seg_mp3_path: str,
@@ -486,12 +530,12 @@ def build_beat_clip(
     clip_path: str,
     width: int,
     height: int,
-    shot_type: ShotKind,
+    condition_type: BeatCondition,
     beat_idx: int,
 ):
     dur = get_audio_duration(seg_mp3_path)
     frames = max(int(round(dur * FPS)), FPS)
-    zoom_expr = _get_beat_motion_expr(shot_type, beat_idx, frames)
+    zoom_expr = _get_beat_motion_expr(condition_type, beat_idx, frames)
 
     style = (
         "FontName=DejaVu Sans,FontSize=12,Bold=1,"
@@ -538,7 +582,7 @@ def upload_video(youtube, video_path: str, title: str, description: str, tags: l
             "title": title[:100],
             "description": description,
             "tags": tags,
-            "categoryId": "20",
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": "public",
@@ -572,9 +616,9 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
         while len(beats) < 2:
             beats.append(
                 VisualBeat(
-                    shot_type="character",
-                    focus_subject="Main Roblox character and nearby townspeople in town street",
-                    visual_prompt=f"{scene.narration}, blocky Roblox character, town street, houses, bright 3D render",
+                    condition_type="narrator_reaction",
+                    scene_condition=scene.narration,
+                    visual_prompt=f"{NARRATOR_PERSONA} in the town while {scene.narration}",
                 )
             )
 
@@ -591,7 +635,7 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
             _trim_audio_segment(full_mp3, seg_mp3, w_start, seg_dur)
             _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
             generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
-            build_beat_clip(png, seg_mp3, seg_srt, mp4, width, height, beat.shot_type, beat_counter)
+            build_beat_clip(png, seg_mp3, seg_srt, mp4, width, height, beat.condition_type, beat_counter)
             clips.append(mp4)
             beat_counter += 1
 
@@ -611,7 +655,7 @@ async def main():
 
     await build_daily_short(plan.scenes, hf_client, "short_today.mp4")
 
-    short_desc = f"{plan.description}\n\n#Shorts #Roblox #RobloxStory #InMyTown"
+    short_desc = f"{plan.description}\n\n#Shorts #AnimatedStory #Mystery #InMyTown"
     upload_video(
         youtube,
         "short_today.mp4",
@@ -627,4 +671,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-                    
+    
