@@ -7,6 +7,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import edge_tts
 from google import genai
@@ -15,7 +16,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from huggingface_hub import InferenceClient
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -29,23 +30,42 @@ SPEECH_RATE = "+24%"
 SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
 
+ShotKind = Literal["character", "town_center", "location", "highlight_clue"]
 
-class Scene(BaseModel):
-    narration: str = Field(description="Fast-paced spoken storytelling line (12-16 words).")
+
+class VisualBeat(BaseModel):
+    shot_type: ShotKind = Field(
+        description=(
+            "Use 'character' for main Roblox characters & townspeople, 'town_center' for bustling town square/streets, "
+            "'location' for specific buildings/places, or 'highlight_clue' for spotlighting an important object/detail."
+        )
+    )
+    focus_subject: str = Field(
+        description="Exact character(s), townspeople, town landmark, or highlighted item visible in this cut."
+    )
     visual_prompt: str = Field(
         description=(
-            "Detailed 3D Roblox town scene with blocky Roblox characters, houses, street, cars or trees, "
-            "expressive faces, cinematic lighting, no text."
+            "Detailed 3D Roblox animation frame with clear blocky Roblox characters, expressive faces, "
+            "and rich town environment details. No text or watermarks."
         )
     )
 
 
+class Scene(BaseModel):
+    narration: str = Field(description="Fast-paced spoken storytelling line (13-16 words).")
+    beats: list[VisualBeat] = Field(
+        description="2 distinct visual beats for this scene: first half and second half of the narration."
+    )
+
+
 class ShortEpisodePlan(BaseModel):
-    short_title: str = Field(description="Viral YouTube Shorts title starting strictly with 'In my town' and ending with #Shorts")
+    short_title: str = Field(
+        description="Viral YouTube Shorts title starting strictly with 'In my town' and ending with #Shorts"
+    )
     description: str = Field(description="SEO YouTube Shorts description for the story.")
     tags: list[str] = Field(description="12 relevant Roblox animation tags.")
     scenes: list[Scene] = Field(
-        description="28 distinct fast-paced scenes telling a complete 2.0 to 2.6 minute Roblox story starting with 'In my town,'."
+        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute Roblox story starting with 'In my town,'."
     )
 
 
@@ -92,9 +112,13 @@ def generate_short_script(trending_titles: list[str], past_titles: list[str]) ->
     STRICT RULES:
     1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end.
     2. Scene 1's `narration` MUST start with: "In my town,"
-    3. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-17 words (around 380-430 words total across all 28 scenes) so that at fast speech speed the total runtime lands between 125 and 158 seconds (2.1 to 2.6 minutes).
-    4. Keep the pacing intense: hook in scene 1, fast escalation, mystery clues, shocking twist around scene 22, and a punchy ending.
-    5. Every `visual_prompt` MUST include blocky Roblox characters in action AND a full town environment (colorful houses, town road, school/park/shops, sky, lighting) — never just a close-up wall or empty background, and never any text in the image.
+    3. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
+    4. Every scene MUST have exactly 2 `beats` (beat 1 for the first half of the line, beat 2 for the second half).
+    5. Across the story, actively feature:
+       - Main blocky Roblox characters with distinct outfits/hair/expressions and nearby townspeople reacting in the scene.
+       - The bustling town center (fountain/plaza, shops, town street, cars, trees) and specific town locations mentioned in the story.
+       - `highlight_clue` shots that focus closely on key objects, glowing clues, locked doors, or important details being talked about.
+    6. Every `visual_prompt` must describe a vivid 3D Roblox animation render with visible characters/town details and zero text or words in the image.
     """
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
@@ -214,6 +238,18 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
         f.write(srt_text + "\n")
 
 
+def _enhance_beat_visual(img_path: str, shot_type: ShotKind):
+    with Image.open(img_path) as im:
+        rgb = im.convert("RGB")
+        if shot_type == "highlight_clue":
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.18)
+            rgb = ImageEnhance.Color(rgb).enhance(1.22)
+        elif shot_type == "character":
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
+            rgb = ImageEnhance.Color(rgb).enhance(1.12)
+        rgb.save(img_path)
+
+
 def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: int, seed: int) -> bool:
     try:
         encoded = urllib.parse.quote(prompt)
@@ -236,16 +272,31 @@ def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: i
         return False
 
 
-def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str, width: int, height: int, idx: int = 0):
+def generate_beat_image(
+    hf_client: InferenceClient,
+    beat: VisualBeat,
+    out_path: str,
+    width: int,
+    height: int,
+    seed_idx: int,
+):
+    framing_hint = {
+        "character": "medium shot centering blocky Roblox characters and nearby townspeople with clear faces and body poses",
+        "town_center": "wide dynamic shot of the bustling Roblox town center, plaza, shops, street, and surrounding townspeople",
+        "location": "clear establishing 3D Roblox view of the story setting and town buildings with characters present",
+        "highlight_clue": "dramatic close-up focus on the key object or clue held or noticed by a blocky Roblox character, dramatic rim light",
+    }[beat.shot_type]
+
     full_prompt = (
-        f"3D Roblox animation render, {prompt}, blocky Roblox characters with faces and outfits, "
-        "full Roblox town street with colorful houses, trees, and sky, bright cinematic lighting, no text, no watermark"
+        f"3D Roblox animation movie frame, {framing_hint}, {beat.focus_subject}, {beat.visual_prompt}, "
+        "blocky Roblox avatar characters, vibrant 3D town setting, cinematic lighting, no text, no captions, no watermark"
     )
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
         "stabilityai/sdxl-turbo",
-    ]
+]
 
+    generated = False
     for model_name in image_models:
         for attempt in range(2):
             try:
@@ -256,67 +307,118 @@ def generate_roblox_image(hf_client: InferenceClient, prompt: str, out_path: str
                     height=height,
                 )
                 img.save(out_path)
-                return
+                generated = True
+                break
             except Exception as e:
                 print(f"HF attempt failed ({model_name}, try {attempt + 1}): {e}")
                 time.sleep(2 * (attempt + 1))
+        if generated:
+            break
 
-    if _generate_via_pollinations(full_prompt, out_path, width, height, seed=1000 + idx * 37):
-        print(f"Generated {out_path} via Pollinations.")
-        return
+    if not generated and _generate_via_pollinations(full_prompt, out_path, width, height, seed=2000 + seed_idx * 41):
+        generated = True
 
-    print(f"WARNING: All image providers failed for {out_path}; using dark town backdrop.")
-    img = Image.new("RGB", (width, height), color=(24, 34, 62))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([(0, int(height * 0.72)), (width, height)], fill=(38, 42, 52))
-    img.save(out_path)
-
-
-def _get_dynamic_motion_expr(idx: int, frames: int) -> str:
-    mode = idx % 5
-    if mode == 0:
-        return "zoom='min(zoom+0.0020,1.22)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    elif mode == 1:
-        return f"zoom='1.16':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
-    elif mode == 2:
-        return "zoom='if(lte(zoom,1.02),1.22,max(1.02,zoom-0.0020))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    elif mode == 3:
-        return f"zoom='1.16':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)/2'"
+    if not generated:
+        print(f"WARNING: Image providers failed for {out_path}; using dark town backdrop.")
+        img = Image.new("RGB", (width, height), color=(24, 34, 62))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([(0, int(height * 0.72)), (width, height)], fill=(38, 42, 52))
+        img.save(out_path)
     else:
-        return f"zoom='min(zoom+0.0016,1.20)':x='(iw-iw/zoom)*(0.25+0.5*on/{frames})':y='(ih-ih/zoom)*(0.85-0.35*on/{frames})'"
+        _enhance_beat_visual(out_path, beat.shot_type)
 
 
-def build_scene_clip(img_path: str, mp3_path: str, srt_path: str, clip_path: str, width: int, height: int, idx: int):
-    dur = get_audio_duration(mp3_path)
+def _get_beat_motion_expr(shot_type: ShotKind, beat_idx: int, frames: int) -> str:
+    if shot_type == "highlight_clue":
+        # Strong punch-in highlight on the focal object/clue
+        return "zoom='min(zoom+0.0032,1.35)':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
+    if shot_type == "character":
+        if beat_idx % 2 == 0:
+            return "zoom='min(zoom+0.0022,1.24)':x='iw/2-(iw/zoom/2)':y='ih*0.38-(ih/zoom*0.38)'"
+        return f"zoom='1.18':x='(iw-iw/zoom)*(0.2+0.6*on/{frames})':y='ih*0.38-(ih/zoom*0.38)'"
+    if shot_type == "town_center":
+        if beat_idx % 2 == 0:
+            return f"zoom='1.16':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
+        return "zoom='if(lte(zoom,1.02),1.22,max(1.02,zoom-0.0020))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    # location
+    return f"zoom='1.17':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(0.75-0.25*on/{frames})'"
+
+
+def _slice_srt_for_window(src_srt: str, dst_srt: str, start_s: float, end_s: float):
+    if not os.path.exists(src_srt):
+        return
+    with open(src_srt, "r", encoding="utf-8") as f:
+        raw = f.read()
+
+    pattern = re.compile(
+        r"(\d+)\s*\n(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*\n(.*?)(?=\n\s*\n|\Z)",
+        re.DOTALL,
+    )
+
+    def to_sec(h, m, s, ms):
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+    blocks = []
+    cue_num = 1
+    for match in pattern.finditer(raw):
+        c_start = to_sec(match.group(2), match.group(3), match.group(4), match.group(5))
+        c_end = to_sec(match.group(6), match.group(7), match.group(8), match.group(9))
+        text = match.group(10).strip()
+        if not text or c_end <= start_s or c_start >= end_s:
+            continue
+        rel_start = max(c_start - start_s, 0.0)
+        rel_end = min(c_end - start_s, max(end_s - start_s, 0.1))
+        if rel_end - rel_start < 0.12:
+            rel_end = min(rel_start + 0.18, max(end_s - start_s, rel_start + 0.18))
+        blocks.append(f"{cue_num}\n{_format_srt_ts(rel_start)} --> {_format_srt_ts(rel_end)}\n{text}\n")
+        cue_num += 1
+
+    with open(dst_srt, "w", encoding="utf-8") as f:
+        f.write("\n".join(blocks) + ("\n" if blocks else ""))
+
+
+def _trim_audio_segment(src_mp3: str, dst_mp3: str, start_s: float, duration_s: float):
+    cmd = [
+        "ffmpeg", "-y", "-ss", f"{start_s:.3f}", "-t", f"{duration_s:.3f}",
+        "-i", src_mp3, "-c:a", "aac", "-b:a", "128k", dst_mp3,
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def build_beat_clip(
+    img_path: str,
+    seg_mp3_path: str,
+    seg_srt_path: str,
+    clip_path: str,
+    width: int,
+    height: int,
+    shot_type: ShotKind,
+    beat_idx: int,
+):
+    dur = get_audio_duration(seg_mp3_path)
     frames = max(int(dur * 25), 25)
-    zoom_expr = _get_dynamic_motion_expr(idx, frames)
+    zoom_expr = _get_beat_motion_expr(shot_type, beat_idx, frames)
 
-    # Compact 3-word caption near bottom of vertical 720x1280 frame
     style = (
         "FontName=DejaVu Sans,FontSize=12,Bold=1,"
         "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
         "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=140"
     )
-    vf_with_subs = (
-        f"scale={width*2}:{height*2},"
-        f"zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25,"
-        f"subtitles=filename='{srt_path}':force_style='{style}'"
-    )
+    has_subs = os.path.exists(seg_srt_path) and os.path.getsize(seg_srt_path) > 10
+    vf_base = f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25"
+    vf_with_subs = f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
+
     cmd = [
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
+        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
         "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
     ]
     try:
         subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError:
-        vf_no_subs = (
-            f"scale={width*2}:{height*2},"
-            f"zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25"
-        )
         fallback_cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", mp3_path,
-            "-vf", vf_no_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
+            "-vf", vf_base, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
         ]
         subprocess.run(fallback_cmd, check=True)
@@ -364,15 +466,41 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
     os.makedirs("work", exist_ok=True)
     width, height = 720, 1280
     clips = []
+    beat_counter = 0
+
     for i, scene in enumerate(scenes):
-        mp3 = f"work/short_{i}.mp3"
-        srt = f"work/short_{i}.srt"
-        png = f"work/short_{i}.png"
-        mp4 = f"work/short_{i}.mp4"
-        await generate_tts(scene.narration, mp3, srt)
-        generate_roblox_image(hf_client, scene.visual_prompt, png, width, height, idx=i)
-        build_scene_clip(png, mp3, srt, mp4, width, height, i)
-        clips.append(mp4)
+        full_mp3 = f"work/scene_{i}_full.mp3"
+        full_srt = f"work/scene_{i}_full.srt"
+        await generate_tts(scene.narration, full_mp3, full_srt)
+        total_dur = get_audio_duration(full_mp3)
+
+        beats = scene.beats[:2] if scene.beats else []
+        while len(beats) < 2:
+            beats.append(
+                VisualBeat(
+                    shot_type="character",
+                    focus_subject="Main Roblox character and nearby townspeople in town street",
+                    visual_prompt=f"{scene.narration}, blocky Roblox character, town street, houses, bright 3D render",
+                )
+            )
+
+        half_dur = max(total_dur / 2.0, 0.8)
+        windows = [(0.0, half_dur), (half_dur, total_dur)]
+
+        for b_idx, (beat, (w_start, w_end)) in enumerate(zip(beats, windows)):
+            seg_dur = max(w_end - w_start, 0.6)
+            seg_mp3 = f"work/beat_{i}_{b_idx}.aac"
+            seg_srt = f"work/beat_{i}_{b_idx}.srt"
+            png = f"work/beat_{i}_{b_idx}.png"
+            mp4 = f"work/beat_{i}_{b_idx}.mp4"
+
+            _trim_audio_segment(full_mp3, seg_mp3, w_start, seg_dur)
+            _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
+            generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
+            build_beat_clip(png, seg_mp3, seg_srt, mp4, width, height, beat.shot_type, beat_counter)
+            clips.append(mp4)
+            beat_counter += 1
+
     concat_clips(clips, out_mp4, max_seconds=162.0)
 
 
