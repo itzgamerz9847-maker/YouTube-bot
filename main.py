@@ -34,6 +34,7 @@ FALLBACK_VOICES = [
 SPEECH_RATE = "+24%"
 SPEECH_PITCH = "+0Hz"
 HISTORY_FILE = "history.json"
+FPS = 25
 
 ShotKind = Literal["character", "town_center", "location", "highlight_clue"]
 
@@ -67,11 +68,42 @@ class ShortEpisodePlan(BaseModel):
     short_title: str = Field(
         description="Viral YouTube Shorts title starting strictly with 'In my town' and ending with #Shorts"
     )
+    story_angle: str = Field(
+        description="Short summary (10-15 words) of this story's unique premise, setting, and twist."
+    )
     description: str = Field(description="SEO YouTube Shorts description for the story.")
     tags: list[str] = Field(description="12 relevant Roblox animation tags.")
     scenes: list[Scene] = Field(
         description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute Roblox story starting with 'In my town,'."
     )
+
+
+def load_history() -> list[dict]:
+    if not os.path.exists(HISTORY_FILE):
+        return []
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        normalized: list[dict] = []
+        for item in data:
+            if isinstance(item, str):
+                normalized.append({"title": item, "angle": ""})
+            elif isinstance(item, dict):
+                normalized.append({
+                    "title": str(item.get("title", "")),
+                    "angle": str(item.get("angle", "")),
+                })
+        return normalized
+    except Exception as e:
+        print("History load warning:", e)
+        return []
+
+
+def save_history(history: list[dict]):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history[-100:], f, indent=2)
 
 
 def get_youtube_service():
@@ -106,42 +138,66 @@ def fetch_trending_roblox_topics(youtube) -> list[str]:
         ]
 
 
-def generate_short_script(trending_titles: list[str], past_titles: list[str]) -> ShortEpisodePlan:
+def _normalize_title_key(title: str) -> str:
+    cleaned = re.sub(r"#shorts\b", "", title.lower())
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def generate_short_script(trending_titles: list[str], past_entries: list[dict]) -> ShortEpisodePlan:
     client = genai.Client(api_key=GEMINI_API_KEY)
+    recent_history = past_entries[-50:]
+    past_titles = [e["title"] for e in recent_history if e.get("title")]
+    past_angles = [e["angle"] for e in recent_history if e.get("angle")]
+    seen_title_keys = {_normalize_title_key(t) for t in past_titles if t}
+
     prompt = f"""
     You are a viral Roblox animation YouTube Shorts storyteller.
     Trending Roblox video titles right now: {json.dumps(trending_titles)}
-    Previously used titles on our channel (DO NOT REPEAT THESE PLOTS): {json.dumps(past_titles[-30:])}
+    Previously used titles (DO NOT REPEAT OR REPHRASE THESE): {json.dumps(past_titles)}
+    Previously used story angles/plots (DO NOT REUSE THESE CONCEPTS, TWISTS, OR MAIN GIMMICKS): {json.dumps(past_angles)}
 
-    Create a brand-new, high-retention 2.0 to 2.6 minute Roblox animation Short.
+    Create a completely fresh, original 2.0 to 2.6 minute Roblox animation Short with a new premise, new characters, and new twist.
     STRICT RULES:
     1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end.
-    2. Scene 1's `narration` MUST start with: "In my town,"
-    3. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
-    4. Every scene MUST have exactly 2 `beats` (beat 1 for the first half of the line, beat 2 for the second half).
-    5. Across the story, actively feature:
+    2. `short_title` MUST be substantially different in wording and plot from every title in the forbidden list above.
+    3. Scene 1's `narration` MUST start with: "In my town,"
+    4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds (2.1-2.6 minutes).
+    5. Every scene MUST have exactly 2 `beats` (beat 1 for the first half of the line, beat 2 for the second half).
+    6. Across the story, actively feature:
        - Main blocky Roblox characters with distinct outfits/hair/expressions and nearby townspeople reacting in the scene.
        - The bustling town center (fountain/plaza, shops, town street, cars, trees) and specific town locations mentioned in the story.
        - `highlight_clue` shots that focus closely on key objects, glowing clues, locked doors, or important details being talked about.
-    6. Every `visual_prompt` must describe a vivid 3D Roblox animation render with visible characters/town details and zero text or words in the image.
+    7. Every `visual_prompt` must describe a vivid 3D Roblox animation render with visible characters/town details and zero text or words in the image.
     """
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
     last_err = None
 
     for model_name in models_to_try:
-        for attempt in range(3):
+        for attempt in range(4):
             try:
+                extra_avoid = ""
+                if attempt > 0 and past_titles:
+                    extra_avoid = (
+                        f"\nIMPORTANT: Your previous attempt was too similar to an existing topic. "
+                        f"Pick a completely different central mystery/event than: {json.dumps(past_titles[-10:])}."
+                    )
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
+                    contents=prompt + extra_avoid,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=ShortEpisodePlan,
-                        temperature=0.88,
+                        temperature=0.95,
                     ),
                 )
-                return ShortEpisodePlan.model_validate_json(response.text)
+                plan = ShortEpisodePlan.model_validate_json(response.text)
+                key = _normalize_title_key(plan.short_title)
+                if key in seen_title_keys and attempt < 3:
+                    print(f"Duplicate title detected ('{plan.short_title}'), regenerating...")
+                    continue
+                return plan
             except Exception as e:
                 last_err = e
                 err_str = str(e)
@@ -266,6 +322,33 @@ def _enhance_beat_visual(img_path: str, shot_type: ShotKind):
         rgb.save(img_path)
 
 
+def _draw_rich_fallback_scene(out_path: str, width: int, height: int, seed_idx: int):
+    img = Image.new("RGB", (width, height), color=(42, 96, 168))
+    draw = ImageDraw.Draw(img)
+    # Sky gradient bands & sun
+    draw.rectangle([(0, 0), (width, int(height * 0.52))], fill=(58, 128, 214))
+    draw.ellipse([(int(width * 0.72), int(height * 0.08)), (int(width * 0.88), int(height * 0.18))], fill=(255, 225, 90))
+    # Town buildings along horizon
+    colors = [(220, 95, 85), (90, 165, 225), (235, 185, 70), (140, 110, 200)]
+    for b in range(4):
+        bx0 = int(width * (0.04 + b * 0.23))
+        bx1 = bx0 + int(width * 0.19)
+        by0 = int(height * (0.34 + ((b + seed_idx) % 2) * 0.04))
+        by1 = int(height * 0.56)
+        draw.rectangle([(bx0, by0), (bx1, by1)], fill=colors[(b + seed_idx) % len(colors)])
+    # Grass & road
+    draw.rectangle([(0, int(height * 0.55)), (width, height)], fill=(68, 156, 86))
+    draw.rectangle([(0, int(height * 0.66)), (width, int(height * 0.84))], fill=(52, 56, 68))
+    # Blocky character silhouettes
+    for c_idx, cx_ratio in enumerate([0.34, 0.62]):
+        cx = int(width * cx_ratio)
+        draw.rectangle([(cx - 18, int(height * 0.54)), (cx + 18, int(height * 0.60))], fill=(250, 204, 150))
+        draw.rectangle([(cx - 24, int(height * 0.60)), (cx + 24, int(height * 0.72))], fill=(55, 130, 235) if c_idx == 0 else (235, 80, 95))
+        draw.rectangle([(cx - 22, int(height * 0.72)), (cx - 2, int(height * 0.82))], fill=(40, 45, 65))
+        draw.rectangle([(cx + 2, int(height * 0.72)), (cx + 22, int(height * 0.82))], fill=(40, 45, 65))
+    img.save(out_path)
+
+
 def _generate_via_pollinations(prompt: str, out_path: str, width: int, height: int, seed: int) -> bool:
     try:
         encoded = urllib.parse.quote(prompt)
@@ -335,27 +418,25 @@ def generate_beat_image(
         generated = True
 
     if not generated:
-        print(f"WARNING: Image providers failed for {out_path}; using dark town backdrop.")
-        img = Image.new("RGB", (width, height), color=(24, 34, 62))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([(0, int(height * 0.72)), (width, height)], fill=(38, 42, 52))
-        img.save(out_path)
+        print(f"WARNING: Image providers failed for {out_path}; drawing town scene fallback.")
+        _draw_rich_fallback_scene(out_path, width, height, seed_idx)
     else:
         _enhance_beat_visual(out_path, beat.shot_type)
 
 
 def _get_beat_motion_expr(shot_type: ShotKind, beat_idx: int, frames: int) -> str:
+    f_denom = max(frames - 1, 1)
     if shot_type == "highlight_clue":
-        return "zoom='min(zoom+0.0032,1.35)':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
+        return f"zoom='1.08+0.26*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.42-(ih/zoom*0.42)'"
     if shot_type == "character":
         if beat_idx % 2 == 0:
-            return "zoom='min(zoom+0.0022,1.24)':x='iw/2-(iw/zoom/2)':y='ih*0.38-(ih/zoom*0.38)'"
-        return f"zoom='1.18':x='(iw-iw/zoom)*(0.2+0.6*on/{frames})':y='ih*0.38-(ih/zoom*0.38)'"
+            return f"zoom='1.05+0.20*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih*0.38-(ih/zoom*0.38)'"
+        return f"zoom='1.18':x='(iw-iw/zoom)*(0.15+0.70*(on/{f_denom}))':y='ih*0.38-(ih/zoom*0.38)'"
     if shot_type == "town_center":
         if beat_idx % 2 == 0:
-            return f"zoom='1.16':x='(iw-iw/zoom)*(on/{frames})':y='(ih-ih/zoom)/2'"
-        return "zoom='if(lte(zoom,1.02),1.22,max(1.02,zoom-0.0020))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    return f"zoom='1.17':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(0.75-0.25*on/{frames})'"
+            return f"zoom='1.16':x='(iw-iw/zoom)*(on/{f_denom})':y='(ih-ih/zoom)/2'"
+        return f"zoom='1.24-0.18*(on/{f_denom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    return f"zoom='1.17':x='(iw-iw/zoom)*(1-on/{f_denom})':y='(ih-ih/zoom)*(0.75-0.25*(on/{f_denom}))'"
 
 
 def _slice_srt_for_window(src_srt: str, dst_srt: str, start_s: float, end_s: float):
@@ -409,7 +490,7 @@ def build_beat_clip(
     beat_idx: int,
 ):
     dur = get_audio_duration(seg_mp3_path)
-    frames = max(int(dur * 25), 25)
+    frames = max(int(round(dur * FPS)), FPS)
     zoom_expr = _get_beat_motion_expr(shot_type, beat_idx, frames)
 
     style = (
@@ -418,13 +499,13 @@ def build_beat_clip(
         "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=140"
     )
     has_subs = os.path.exists(seg_srt_path) and os.path.getsize(seg_srt_path) > 10
-    vf_base = f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps=25"
+    vf_base = f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps={FPS},format=yuv420p"
     vf_with_subs = f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
 
     cmd = [
         "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
         "-vf", vf_with_subs, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
+        "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
     ]
     try:
         subprocess.run(cmd, check=True)
@@ -432,14 +513,14 @@ def build_beat_clip(
         fallback_cmd = [
             "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", seg_mp3_path,
             "-vf", vf_base, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-shortest", clip_path,
+            "-c:a", "aac", "-b:a", "128k", "-t", f"{dur:.3f}", clip_path,
         ]
         subprocess.run(fallback_cmd, check=True)
 
 
 def concat_clips(clip_paths: list[str], output_mp4: str, max_seconds: float = 162.0):
     list_file = f"{output_mp4}.txt"
-    with open(list_file, "w") as f:
+    with open(list_file, "w", encoding="utf-8") as f:
         for p in clip_paths:
             f.write(f"file '{os.path.abspath(p)}'\n")
     cmd = [
@@ -520,7 +601,7 @@ async def build_daily_short(scenes: list[Scene], hf_client: InferenceClient, out
 
 
 async def main():
-    history = json.load(open(HISTORY_FILE)) if os.path.exists(HISTORY_FILE) else []
+    history = load_history()
     youtube = get_youtube_service()
     hf_client = InferenceClient(token=HF_TOKEN)
 
@@ -539,11 +620,11 @@ async def main():
         plan.tags + ["Shorts"],
     )
 
-    history.append(plan.short_title)
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(history, f, indent=2)
+    history.append({"title": plan.short_title, "angle": plan.story_angle})
+    save_history(history)
+    print("Updated history.json with new topic. Make sure your GitHub workflow commits history.json!")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
+                    
