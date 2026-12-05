@@ -46,10 +46,14 @@ FPS = 25
 NUM_SCENES = 28
 MIN_TOTAL_SEC = 120.0
 MAX_TOTAL_SEC = 162.0
-# Script word-count window (wider than the 370-430 target so we do not retry too often;
+# Script word-count window (wider than the 420-500 target so we do not retry too often;
 # the real gate is the measured audio length)
-MIN_WORDS_TOTAL = 350
-MAX_WORDS_TOTAL = 450
+MIN_WORDS_TOTAL = 400
+MAX_WORDS_TOTAL = 540
+# Narration length we aim for when adjusting the speech speed (middle-low part of 120-162 s)
+TARGET_SEC = 132.0
+MIN_RATE_PCT = -8
+MAX_RATE_PCT = 32
 # If more than this many images fall back to the plain PIL drawing, stop before uploading
 MAX_FALLBACK_IMAGES = 6
 # Images reused from earlier beats when every provider fails; too many makes the video repetitive
@@ -108,7 +112,7 @@ class VisualBeat(BaseModel):
 
 
 class Scene(BaseModel):
-    narration: str = Field(description="Fast-paced spoken storytelling line (13-16 words).")
+    narration: str = Field(description="Fast-paced spoken storytelling line (15-18 words).")
     beats: list[VisualBeat] = Field(
         description="2 distinct visual beats matching the first half and second half of the narration."
     )
@@ -235,7 +239,7 @@ def validate_plan(plan: ShortEpisodePlan) -> list[str]:
     total = sum(_word_count(s.narration) for s in plan.scenes)
     if not MIN_WORDS_TOTAL <= total <= MAX_WORDS_TOTAL:
         problems.append(
-            f"the narration totals {total} words; it must total about 370-430 words (13-16 per scene)"
+            f"the narration totals {total} words; it must total about 420-500 words (15-18 per scene)"
         )
     return problems
 
@@ -260,7 +264,7 @@ def generate_short_script(
     1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end. Keep it under 90 characters.
     2. `short_title` MUST be substantially different in wording and plot from every title in the forbidden list above.
     3. Scene 1's `narration` MUST start with: "In my town,"
-    4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 13-16 words (around 370-430 words total across all 28 scenes) so total runtime lands around 125-158 seconds.
+    4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 15-18 words (around 420-500 words total across all 28 scenes) so total runtime lands around 125-158 seconds.
     5. Every scene MUST have 2 `beats` matching the first half and second half of that scene's narration.
     6. Every `visual_prompt` must plainly describe only what is happening: who, where, action, mood, camera angle. Characters are blocky Roblox avatars in a colorful Brookhaven-style town. Do NOT mention art styles, photos, realism, anime or cinema; the art style is added automatically. The main narrator's outfit is added automatically, so do not redescribe it.
     7. Regularly show the narrator reacting to events alongside townspeople, town landmarks, and close-up clues matching the exact situation in the narration.
@@ -385,18 +389,18 @@ def get_audio_duration(audio_path: str) -> float:
     return max(float(out), 1.5)
 
 
-def _make_communicate(text: str, voice_name: str):
+def _make_communicate(text: str, voice_name: str, rate: str = SPEECH_RATE):
     # Newer edge-tts versions only send word timings if WordBoundary is requested.
     # Older versions do not accept the argument, so fall back without it.
     try:
         return edge_tts.Communicate(
-            text, voice_name, rate=SPEECH_RATE, pitch=SPEECH_PITCH, boundary="WordBoundary"
+            text, voice_name, rate=rate, pitch=SPEECH_PITCH, boundary="WordBoundary"
         )
     except TypeError:
-        return edge_tts.Communicate(text, voice_name, rate=SPEECH_RATE, pitch=SPEECH_PITCH)
+        return edge_tts.Communicate(text, voice_name, rate=rate, pitch=SPEECH_PITCH)
 
 
-async def generate_tts(text: str, mp3_path: str, srt_path: str):
+async def generate_tts(text: str, mp3_path: str, srt_path: str, rate: str = SPEECH_RATE):
     voices_to_try = [VOICE] + [v for v in FALLBACK_VOICES if v != VOICE]
     last_err = None
 
@@ -404,7 +408,7 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str):
         for attempt in range(3):
             word_events: list[tuple[float, float, str]] = []
             try:
-                communicate = _make_communicate(text, voice_name)
+                communicate = _make_communicate(text, voice_name, rate)
                 with open(mp3_path, "wb") as f:
                     async for chunk in communicate.stream():
                         if chunk["type"] == "audio":
@@ -487,6 +491,7 @@ def _draw_roblox_fallback_scene(out_path: str, width: int, height: int, seed_idx
     final_img = img.resize((width, height), Image.Resampling.LANCZOS)
     final_img.save(out_path, "PNG", optimize=True)
 
+
 def _generate_via_pollinations(
     prompt: str, out_path: str, width: int, height: int, seed: int, condition_type: BeatCondition
 ) -> bool:
@@ -525,7 +530,6 @@ def _generate_via_pollinations(
             time.sleep(4 * (attempt + 1))
     return False
 
-    
 
 def _generate_via_cloudflare(
     prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
@@ -811,14 +815,25 @@ def upload_video(youtube, video_path: str, title: str, description: str, tags: l
     return video_id
 
 
-async def synthesize_all_audio(scenes: list[Scene]) -> list[dict]:
+def _rate_pct(rate: str) -> int:
+    m = re.match(r"\s*([+-]?\d+)\s*%", rate)
+    return int(m.group(1)) if m else 0
+
+
+def _rate_for_target(total_sec: float, current_pct: int) -> int:
+    """Speech-rate percent that should bring the narration close to TARGET_SEC."""
+    factor = (1 + current_pct / 100.0) * total_sec / TARGET_SEC
+    return max(MIN_RATE_PCT, min(MAX_RATE_PCT, round((factor - 1) * 100)))
+
+
+async def synthesize_all_audio(scenes: list[Scene], rate: str = SPEECH_RATE) -> list[dict]:
     """Make the voice for every scene first, so we know the real runtime before spending image credits."""
     os.makedirs("work", exist_ok=True)
     items = []
     for i, scene in enumerate(scenes):
         mp3 = f"work/scene_{i}_full.mp3"
         srt = f"work/scene_{i}_full.srt"
-        await generate_tts(scene.narration, mp3, srt)
+        await generate_tts(scene.narration, mp3, srt, rate)
         items.append({"mp3": mp3, "srt": srt, "dur": get_audio_duration(mp3)})
         await asyncio.sleep(0.3)
     return items
@@ -884,22 +899,35 @@ async def main():
     notes = ""
     for plan_try in range(3):
         candidate = generate_short_script(trending, history, notes)
-        print("Generated script:", candidate.short_title)
-        items = await synthesize_all_audio(candidate.scenes)
+        words = sum(_word_count(sc.narration) for sc in candidate.scenes)
+        print(f"Generated script: {candidate.short_title} ({words} words)")
+
+        rate_pct = _rate_pct(SPEECH_RATE)
+        items = await synthesize_all_audio(candidate.scenes, f"{rate_pct:+d}%")
         total = sum(item["dur"] for item in items)
-        print(f"Narration length: {total:.1f}s")
+        print(f"Narration length: {total:.1f}s at {rate_pct:+d}% speed")
+
+        if not (MIN_TOTAL_SEC <= total <= MAX_TOTAL_SEC):
+            # Same script, different speech speed: cheaper and more reliable than a new script
+            new_pct = _rate_for_target(total, rate_pct)
+            if new_pct != rate_pct:
+                print(f"Adjusting speech speed to {new_pct:+d}% to fit the target length...")
+                items = await synthesize_all_audio(candidate.scenes, f"{new_pct:+d}%")
+                total = sum(item["dur"] for item in items)
+                print(f"Narration length: {total:.1f}s at {new_pct:+d}% speed")
+
         if MIN_TOTAL_SEC <= total <= MAX_TOTAL_SEC:
             plan, audio_items = candidate, items
             break
         if total > MAX_TOTAL_SEC:
             notes = (
                 f"The last script was {total:.0f} seconds when spoken, which is too long. "
-                "Make every scene 13-14 words."
+                "Make every scene 14-15 words."
             )
         else:
             notes = (
                 f"The last script was only {total:.0f} seconds when spoken, which is too short. "
-                "Make every scene 15-16 words."
+                "Make every scene 17-18 words."
             )
 
     if plan is None:
