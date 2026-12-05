@@ -525,6 +525,7 @@ def _generate_via_pollinations(
             time.sleep(4 * (attempt + 1))
     return False
 
+    
 
 def _generate_via_cloudflare(
     prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
@@ -538,7 +539,7 @@ def _generate_via_cloudflare(
     tmp_path = f"{out_path}.cf.png"
     for attempt in range(2):
         try:
-            payload = json.dumps({"prompt": prompt[:2000], "num_steps": 4}).encode("utf-8")
+            payload = json.dumps({"prompt": prompt[:2000]}).encode("utf-8")
             req = urllib.request.Request(
                 url,
                 data=payload,
