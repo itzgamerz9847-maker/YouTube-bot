@@ -59,12 +59,19 @@ MAX_FALLBACK_IMAGES = 6
 # Images reused from earlier beats when every provider fails; too many makes the video repetitive
 MAX_REUSED_IMAGES = 24
 
+# Look of the sample video: fast cuts (about 1.5 s per shot) and one caption word at a time
+BEATS_PER_SCENE = 3
+CAPTION_WORDS = 1
+CAPTION_UPPERCASE = False
+CAPTION_FONT_SIZE = 64
+CAPTION_MARGIN_V = 380  # pixels from the bottom edge (puts the word about 2/3 of the way down)
+OPENERS = ("In my town", "In my world")
+
 # Art direction goes FIRST in every prompt (SDXL-Turbo only reads the first ~77 tokens).
 # Describe what we want; image models ignore or even misread "no X" phrases.
 STYLE_PREFIX = (
-    "3D game screenshot, Roblox style: blocky characters with cube heads, simple smiley faces, "
-    "rectangular arms and legs, glossy plastic bricks, bright saturated colors, "
-    "colorful suburban Brookhaven town with blocky houses and flat gray roads"
+    "3D game screenshot, Roblox style: blocky characters with cube heads, simple faces, "
+    "glossy plastic materials, rich game-engine lighting and shadows"
 )
 
 # Same narrator description in every prompt keeps the character looking consistent
@@ -87,26 +94,52 @@ IMAGE_STATS = {"cloudflare": 0, "hf": 0, "pollinations": 0, "reused": 0, "fallba
 GENERATED_IMAGES: list[tuple[str, str]] = []  # (path, condition_type) of images made this run
 
 BeatCondition = Literal["narrator_reaction", "situation_action", "town_setting", "clue_closeup"]
+CameraAngle = Literal[
+    "extreme_closeup", "low_angle", "first_person", "wide_establishing", "over_the_shoulder", "medium"
+]
+
+CAMERA_TEXT = {
+    "extreme_closeup": "extreme close-up with shallow depth of field",
+    "low_angle": "dramatic low-angle shot looking up",
+    "first_person": "first-person view with the character's own blocky arms in the foreground",
+    "wide_establishing": "wide establishing shot",
+    "over_the_shoulder": "over-the-shoulder shot",
+    "medium": "medium shot",
+}
+
+
+class Character(BaseModel):
+    name: str = Field(description="Short first name such as Mikey, or a role such as The King.")
+    look: str = Field(
+        description=(
+            "Fixed look of this blocky Roblox character: hair color and style, outfit colors, "
+            "one unique feature or accessory. Reused in every picture, so keep it short and concrete."
+        )
+    )
 
 
 class VisualBeat(BaseModel):
     condition_type: BeatCondition = Field(
         description=(
-            "Match the exact situation in this half of the narration: "
-            "'narrator_reaction' shows the narrator avatar reacting to the moment, "
-            "'situation_action' shows avatars and townspeople acting out the situation, "
-            "'town_setting' shows the town street, plaza or buildings in that situation, "
+            "Match the exact situation in this part of the narration: "
+            "'narrator_reaction' shows a character reacting to the moment, "
+            "'situation_action' shows characters acting out the situation, "
+            "'town_setting' shows the location itself in that situation, "
             "'clue_closeup' shows a close-up of the key object or clue."
         )
+    )
+    camera: CameraAngle = Field(description="Camera angle for this shot. Vary it from shot to shot.")
+    characters_in_shot: list[str] = Field(
+        description="Exact names (from `characters`) of who is visible; [] for an empty place or an object."
     )
     scene_condition: str = Field(
         description="What is happening right now in this beat (event, mood, action, mystery, discovery)."
     )
     visual_prompt: str = Field(
         description=(
-            "Plainly describe only the scene: who is there, where, what they do, the mood and the camera "
-            "angle. Do not mention art style, realism, photos or anime; the Roblox style is added automatically. "
-            "No text or letters in the picture."
+            "Plainly describe only this one moment: the action, the mood, the lighting and small details. "
+            "Do not describe the characters' looks. Do not mention art style, realism, photos or anime; "
+            "the Roblox style is added automatically. No text or letters in the picture."
         )
     )
 
@@ -114,21 +147,33 @@ class VisualBeat(BaseModel):
 class Scene(BaseModel):
     narration: str = Field(description="Fast-paced spoken storytelling line (15-18 words).")
     beats: list[VisualBeat] = Field(
-        description="2 distinct visual beats matching the first half and second half of the narration."
+        description=f"{BEATS_PER_SCENE} distinct visual beats, in order, matching consecutive parts of the narration."
     )
 
 
 class ShortEpisodePlan(BaseModel):
     short_title: str = Field(
-        description="Viral YouTube Shorts title starting strictly with 'In my town' and ending with #Shorts"
+        description=(
+            "Viral YouTube Shorts title starting strictly with 'In my town' or 'In my world' "
+            "and ending with #Shorts"
+        )
     )
     story_angle: str = Field(
         description="Short summary (10-15 words) of this story's unique premise, setting, and twist."
     )
+    world_setting: str = Field(
+        description=(
+            "One sentence describing the single main location with its colors, weather and mood, "
+            "reused in every picture, e.g. 'snowy blocky village covered in white spider webs, pale blue sky'."
+        )
+    )
+    characters: list[Character] = Field(
+        description="3 to 5 recurring named characters. The first one is the narrator ('I')."
+    )
     description: str = Field(description="SEO YouTube Shorts description for the story.")
     tags: list[str] = Field(description="12 relevant Roblox animation tags.")
     scenes: list[Scene] = Field(
-        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute story starting with 'In my town,'."
+        description="28 fast-paced scenes telling a complete 2.0 to 2.6 minute story, opening with the title's opening words."
     )
 
 
@@ -212,28 +257,40 @@ def safe_title(title: str) -> str:
     return f"{t} #Shorts"
 
 
+def _matching_opener(text: str) -> str | None:
+    low = text.strip().lower()
+    for opener in OPENERS:
+        if low.startswith(opener.lower()):
+            return opener
+    return None
+
+
 def repair_plan(plan: ShortEpisodePlan) -> ShortEpisodePlan:
-    """Fix small, safe problems automatically (capitalisation, #Shorts suffix, extra scenes)."""
+    """Fix small, safe problems automatically (capitalisation, #Shorts suffix, opener, extra scenes)."""
     title = plan.short_title.strip()
-    if title.lower().startswith("in my town"):
-        title = "In my town" + title[len("in my town"):]
+    opener = _matching_opener(title)
+    if opener:
+        title = opener + title[len(opener):]
     plan.short_title = safe_title(title)
+    opener = opener or OPENERS[0]
 
     plan.scenes = plan.scenes[:NUM_SCENES]
     if plan.scenes:
         first = plan.scenes[0].narration.strip()
-        if first.lower().startswith("in my town,"):
-            first = "In my town," + first[len("in my town,"):]
+        low = first.lower()
+        matched = next((o for o in OPENERS if low.startswith(o.lower() + ",")), None)
+        if matched:
+            first = opener + "," + first[len(matched) + 1:]
         else:
-            first = "In my town, " + (first[:1].lower() + first[1:] if first else "")
+            first = f"{opener}, " + (first[:1].lower() + first[1:] if first else "")
         plan.scenes[0].narration = first.strip()
     return plan
 
 
 def validate_plan(plan: ShortEpisodePlan) -> list[str]:
     problems: list[str] = []
-    if not plan.short_title.startswith("In my town"):
-        problems.append('the title must start with "In my town"')
+    if not any(plan.short_title.startswith(o) for o in OPENERS):
+        problems.append('the title must start with "In my town" or "In my world"')
     if len(plan.scenes) != NUM_SCENES:
         problems.append(f"write exactly {NUM_SCENES} scenes (you wrote {len(plan.scenes)})")
     total = sum(_word_count(s.narration) for s in plan.scenes)
@@ -241,6 +298,10 @@ def validate_plan(plan: ShortEpisodePlan) -> list[str]:
         problems.append(
             f"the narration totals {total} words; it must total about 420-500 words (15-18 per scene)"
         )
+    if len(plan.characters) < 2:
+        problems.append("define 3 to 5 named recurring characters with a fixed look each")
+    if not plan.world_setting.strip():
+        problems.append("fill in world_setting")
     return problems
 
 
@@ -259,15 +320,20 @@ def generate_short_script(
     Previously used titles (DO NOT REPEAT OR REPHRASE THESE): {json.dumps(past_titles)}
     Previously used story angles/plots (DO NOT REUSE THESE CONCEPTS, TWISTS, OR MAIN GIMMICKS): {json.dumps(past_angles)}
 
-    Create a completely fresh, original 2.0 to 2.6 minute Roblox animation Short with a new premise and new twist.
+    Create a completely fresh, original 2.0 to 2.6 minute Roblox animation Short in the viral "In my town" / "In my world" style:
+    a bold, fantastical rule of the world (for example: everyone slowly grows extra spider legs and a crowned king rules the town)
+    that gets worse and worse, with a twist near the end and a cliffhanger final line.
+    STORY STYLE: narrate in first person as the narrator ("I"). Use 3 to 5 recurring named characters (the first is the narrator,
+    then a friend, a rival, a boss or king) and say their names often. Keep everything in ONE main location described in `world_setting`.
+    Use short punchy sentences, high stakes and surprises.
     STRICT RULES:
-    1. `short_title` MUST start with the exact words: "In my town" and include #Shorts at the end. Keep it under 90 characters.
+    1. `short_title` MUST start with the exact words "In my town" OR "In my world" and include #Shorts at the end. Keep it under 90 characters.
     2. `short_title` MUST be substantially different in wording and plot from every title in the forbidden list above.
-    3. Scene 1's `narration` MUST start with: "In my town,"
+    3. Scene 1's `narration` MUST start with the same opening words as the title followed by a comma: "In my town," or "In my world,".
     4. Write exactly 28 scenes in `scenes`. Each scene's `narration` MUST be 15-18 words (around 420-500 words total across all 28 scenes) so total runtime lands around 125-158 seconds.
-    5. Every scene MUST have 2 `beats` matching the first half and second half of that scene's narration.
-    6. Every `visual_prompt` must plainly describe only what is happening: who, where, action, mood, camera angle. Characters are blocky Roblox avatars in a colorful Brookhaven-style town. Do NOT mention art styles, photos, realism, anime or cinema; the art style is added automatically. The main narrator's outfit is added automatically, so do not redescribe it.
-    7. Regularly show the narrator reacting to events alongside townspeople, town landmarks, and close-up clues matching the exact situation in the narration.
+    5. Every scene MUST have exactly {BEATS_PER_SCENE} `beats`, in order, matching consecutive parts of that scene's narration. Each beat is ONE clear moment. Vary `camera` from shot to shot (close-ups, low angles, first-person, wide shots).
+    6. In `characters`, give each character a fixed `look` (hair color and style, outfit colors, one unique feature). In every beat list who is visible in `characters_in_shot` using the exact names. Never redescribe a character's look inside `visual_prompt`.
+    7. Every `visual_prompt` must plainly describe only what is happening: the action, the mood, the lighting (it changes with the story, for example warm sunset, dark night, glowing danger) and small details. Do NOT mention art styles, photos, realism, anime or cinema; the Roblox art style is added automatically.
     8. Never put text, captions, or letters inside any `visual_prompt`.
     """
 
@@ -344,12 +410,21 @@ def _parse_srt_ts(text: str) -> float:
     return int(h) * 3600 + int(mi) * 60 + int(s) + int(ms.ljust(3, "0")[:3]) / 1000.0
 
 
-def _build_3word_srt_fallback(text: str, duration_sec: float) -> str:
-    words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
-    if not words:
-        return f"1\n00:00:00,000 --> {_format_srt_ts(max(duration_sec, 1.0))}\nSTORY\n"
+def _clean_caption_word(word: str) -> str:
+    return re.sub(r"^[^\w]+|[^\w]+$", "", word.strip())
 
-    chunks = [" ".join(words[i : i + 3]).upper() for i in range(0, len(words), 3)]
+
+def _caption_text(words: list[str]) -> str:
+    text = " ".join(words)
+    return text.upper() if CAPTION_UPPERCASE else text
+
+
+def _build_caption_srt_fallback(text: str, duration_sec: float) -> str:
+    words = [w for w in (_clean_caption_word(x) for x in text.split()) if w]
+    if not words:
+        return f"1\n00:00:00,000 --> {_format_srt_ts(max(duration_sec, 1.0))}\nstory\n"
+
+    chunks = [_caption_text(words[i : i + CAPTION_WORDS]) for i in range(0, len(words), CAPTION_WORDS)]
     step = max(duration_sec, 1.5) / len(chunks)
     blocks = []
     for idx, chunk in enumerate(chunks):
@@ -359,23 +434,30 @@ def _build_3word_srt_fallback(text: str, duration_sec: float) -> str:
     return "\n".join(blocks)
 
 
-def _build_short_cues_from_words(word_events: list[tuple[float, float, str]], chunk_size: int = 3) -> str:
-    if not word_events:
+def _build_short_cues_from_words(
+    word_events: list[tuple[float, float, str]], chunk_size: int = CAPTION_WORDS
+) -> str:
+    cleaned = [(st, en, _clean_caption_word(w)) for st, en, w in word_events]
+    cleaned = [c for c in cleaned if c[2]]
+    if not cleaned:
         return ""
     blocks = []
     idx = 1
-    for i in range(0, len(word_events), chunk_size):
-        chunk = word_events[i : i + chunk_size]
+    for i in range(0, len(cleaned), chunk_size):
+        chunk = cleaned[i : i + chunk_size]
         start_s = chunk[0][0]
         end_s = max(chunk[-1][1], start_s + 0.22)
-        if i + chunk_size < len(word_events):
-            next_start = word_events[i + chunk_size][0]
-            if next_start > end_s:
-                end_s = min(next_start, end_s + 0.08)
-        words = " ".join(w.strip() for _, _, w in chunk if w.strip()).upper()
-        if not words:
-            continue
-        blocks.append(f"{idx}\n{_format_srt_ts(start_s)} --> {_format_srt_ts(end_s)}\n{words}\n")
+        if i + chunk_size < len(cleaned):
+            next_start = cleaned[i + chunk_size][0]
+            gap = next_start - end_s
+            if gap < 0:
+                end_s = max(next_start, start_s + 0.12)
+            elif gap < 0.3:
+                end_s = next_start  # no flicker between words
+            else:
+                end_s += 0.08
+        text = _caption_text([w for _, _, w in chunk])
+        blocks.append(f"{idx}\n{_format_srt_ts(start_s)} --> {_format_srt_ts(end_s)}\n{text}\n")
         idx += 1
     return "\n".join(blocks)
 
@@ -421,10 +503,10 @@ async def generate_tts(text: str, mp3_path: str, srt_path: str, rate: str = SPEE
                                 word_events.append((start_s, start_s + dur_s, word_text))
 
                 if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
-                    srt_text = _build_short_cues_from_words(word_events, chunk_size=3).strip()
+                    srt_text = _build_short_cues_from_words(word_events).strip()
                     if not srt_text:
                         dur = get_audio_duration(mp3_path)
-                        srt_text = _build_3word_srt_fallback(text, dur).strip()
+                        srt_text = _build_caption_srt_fallback(text, dur).strip()
                     with open(srt_path, "w", encoding="utf-8") as f:
                         f.write(srt_text + "\n")
                     return
@@ -595,13 +677,36 @@ def _reuse_earlier_image(out_path: str, condition_type: BeatCondition, seed_idx:
 
 
 def _clean_visual_text(text: str) -> str:
-    cleaned = BAD_STYLE_WORDS.sub("", text)
+    cleaned = re.sub(
+        r"\b(?:a|an)\s+(?:cinematic\s+|realistic\s+)*(?:photo|photograph|portrait)\s+of\b",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = BAD_STYLE_WORDS.sub("", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip(" ,.")
+
+
+def _subject_text(plan: ShortEpisodePlan, beat: VisualBeat) -> str:
+    """Fixed looks of the characters visible in this beat (keeps them consistent between pictures)."""
+    cast = {c.name.strip().lower(): c for c in plan.characters}
+    chosen = []
+    for name in beat.characters_in_shot:
+        c = cast.get(name.strip().lower())
+        if c and c not in chosen:
+            chosen.append(c)
+    chosen = chosen[:2]
+    if not chosen and beat.condition_type in ("narrator_reaction", "situation_action") and plan.characters:
+        chosen = [plan.characters[0]]
+    if not chosen and beat.condition_type in ("narrator_reaction", "situation_action"):
+        return ROBLOX_AVATAR
+    return " and ".join(f"a blocky Roblox character, {_clean_visual_text(c.look)}" for c in chosen)
 
 
 def generate_beat_image(
     hf_client: InferenceClient,
     beat: VisualBeat,
+    plan: ShortEpisodePlan,
     out_path: str,
     width: int,
     height: int,
@@ -610,14 +715,21 @@ def generate_beat_image(
     """Create one beat image. Returns the source: cloudflare, hf, pollinations, reused or fallback."""
     situation = _clean_visual_text(beat.scene_condition)
     action = _clean_visual_text(beat.visual_prompt)
-    condition_framing = {
-        "narrator_reaction": f"medium shot of {ROBLOX_AVATAR} with an expressive face, {situation}",
-        "situation_action": f"{ROBLOX_AVATAR} and other blocky townspeople, {situation}",
-        "town_setting": f"wide shot of the colorful blocky town street with {ROBLOX_AVATAR}, {situation}",
-        "clue_closeup": f"close-up of the key object, {situation}, {ROBLOX_AVATAR} nearby",
-    }[beat.condition_type]
+    world = _clean_visual_text(plan.world_setting) or "colorful blocky Roblox town with flat gray roads"
+    camera = CAMERA_TEXT.get(beat.camera, "medium shot")
+    who = _subject_text(plan, beat)
 
-    full_prompt = f"{STYLE_PREFIX}. {condition_framing}. {action}. Main subject centered in the frame."
+    if beat.condition_type == "clue_closeup":
+        focus = f"close-up of the key object: {situation}"
+    elif beat.condition_type == "town_setting":
+        focus = f"{situation}, wide view of the location"
+    elif beat.condition_type == "narrator_reaction":
+        focus = f"{situation}, expressive blocky face"
+    else:
+        focus = situation
+
+    parts = [STYLE_PREFIX, camera, who, focus, action, f"Setting: {world}", "Main subject centered in the frame"]
+    full_prompt = ". ".join(p for p in parts if p) + "."
 
     image_models = [
         "black-forest-labs/FLUX.1-schnell",
@@ -706,7 +818,7 @@ def _trim_audio_segment(src_audio: str, dst_m4a: str, start_sec: float, dur_sec:
 
 
 def _slice_srt_for_window(src_srt: str, dst_srt: str, w_start: float, w_end: float):
-    """Keep the caption cues that START inside the window, shifted so the window begins at 0."""
+    """Keep the caption cues whose middle falls inside the window, shifted so the window begins at 0."""
     try:
         with open(src_srt, "r", encoding="utf-8") as f:
             raw = f.read()
@@ -722,9 +834,9 @@ def _slice_srt_for_window(src_srt: str, dst_srt: str, w_start: float, w_end: flo
         start_txt, end_txt = [p.strip() for p in lines[1].split("-->", 1)]
         start = _parse_srt_ts(start_txt)
         end = _parse_srt_ts(end_txt)
-        if not (w_start <= start < w_end):
+        if not (w_start <= (start + end) / 2.0 < w_end):
             continue
-        new_start = start - w_start
+        new_start = max(start - w_start, 0.0)
         new_end = max(min(end, w_end) - w_start, new_start + 0.12)
         text = " ".join(line.strip() for line in lines[2:])
         blocks.append(f"{idx}\n{_format_srt_ts(new_start)} --> {_format_srt_ts(new_end)}\n{text}\n")
@@ -732,6 +844,54 @@ def _slice_srt_for_window(src_srt: str, dst_srt: str, w_start: float, w_end: flo
 
     with open(dst_srt, "w", encoding="utf-8") as f:
         f.write("\n".join(blocks))
+
+
+def _ass_ts(seconds: float) -> str:
+    cs = max(int(round(seconds * 100)), 0)
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def _srt_to_ass(srt_path: str, ass_path: str, width: int, height: int) -> bool:
+    """Write an ASS caption file whose sizes are real pixels (PlayRes equals the video size)."""
+    try:
+        with open(srt_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return False
+
+    events = []
+    for block in re.split(r"\n\s*\n", raw.strip()):
+        lines = block.strip().splitlines()
+        if len(lines) < 3 or "-->" not in lines[1]:
+            continue
+        start_txt, end_txt = [p.strip() for p in lines[1].split("-->", 1)]
+        text = " ".join(line.strip() for line in lines[2:]).replace("{", "(").replace("}", ")")
+        events.append(
+            f"Dialogue: 0,{_ass_ts(_parse_srt_ts(start_txt))},{_ass_ts(_parse_srt_ts(end_txt))},"
+            f"Default,,0,0,0,,{text}"
+        )
+    if not events:
+        return False
+
+    outline = max(CAPTION_FONT_SIZE // 10, 3)
+    header = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\nWrapStyle: 2\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,DejaVu Sans,{CAPTION_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+        f"-1,0,0,0,100,100,0,0,1,{outline},2,2,40,40,{CAPTION_MARGIN_V},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(events) + "\n")
+    return True
 
 
 def build_beat_clip(
@@ -748,19 +908,13 @@ def build_beat_clip(
     frames = max(int(round(dur * FPS)), FPS)
     zoom_expr = _get_beat_motion_expr(condition_type, beat_idx, frames)
 
-    style = (
-        "FontName=DejaVu Sans,FontSize=12,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
-        "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=140"
-    )
-    has_subs = os.path.exists(seg_srt_path) and os.path.getsize(seg_srt_path) > 10
+    ass_path = os.path.splitext(seg_srt_path)[0] + ".ass"
+    has_subs = _srt_to_ass(seg_srt_path, ass_path, width, height)
     vf_base = (
         f"scale={width*2}:{height*2},zoompan={zoom_expr}:d={frames}:s={width}x{height}:fps={FPS},"
         "format=yuv420p"
     )
-    vf_with_subs = (
-        f"{vf_base},subtitles=filename='{seg_srt_path}':force_style='{style}'" if has_subs else vf_base
-    )
+    vf_with_subs = f"{vf_base},ass=filename='{ass_path}'" if has_subs else vf_base
 
     def _cmd(vf: str) -> list[str]:
         return [
@@ -772,7 +926,7 @@ def build_beat_clip(
     try:
         subprocess.run(_cmd(vf_with_subs), check=True)
     except subprocess.CalledProcessError:
-        print(f"Subtitle render failed for {clip_path}; building without captions.")
+        print(f"Caption render failed for {clip_path}; building without captions.")
         subprocess.run(_cmd(vf_base), check=True)
 
 
@@ -840,27 +994,32 @@ async def synthesize_all_audio(scenes: list[Scene], rate: str = SPEECH_RATE) -> 
 
 
 async def build_daily_short(
-    scenes: list[Scene], audio_items: list[dict], hf_client: InferenceClient, out_mp4: str
+    plan: ShortEpisodePlan, audio_items: list[dict], hf_client: InferenceClient, out_mp4: str
 ):
     width, height = 720, 1280
     clips = []
     beat_counter = 0
 
-    for i, (scene, audio) in enumerate(zip(scenes, audio_items)):
+    for i, (scene, audio) in enumerate(zip(plan.scenes, audio_items)):
         full_mp3, full_srt, total_dur = audio["mp3"], audio["srt"], audio["dur"]
 
-        beats = list(scene.beats[:2]) if scene.beats else []
-        while len(beats) < 2:
+        beats = list(scene.beats[:BEATS_PER_SCENE]) if scene.beats else []
+        while len(beats) < BEATS_PER_SCENE:
             beats.append(
                 VisualBeat(
                     condition_type="narrator_reaction",
+                    camera="medium",
+                    characters_in_shot=[],
                     scene_condition=scene.narration,
-                    visual_prompt=f"the narrator in the town while {scene.narration}",
+                    visual_prompt=f"the narrator reacts while: {scene.narration}",
                 )
             )
 
-        half_dur = max(total_dur / 2.0, 0.8)
-        windows = [(0.0, half_dur), (half_dur, total_dur)]
+        step = total_dur / BEATS_PER_SCENE
+        windows = [
+            (k * step, (k + 1) * step if k < BEATS_PER_SCENE - 1 else total_dur)
+            for k in range(BEATS_PER_SCENE)
+        ]
 
         for b_idx, (beat, (w_start, w_end)) in enumerate(zip(beats, windows)):
             seg_dur = max(w_end - w_start, 0.6)
@@ -871,7 +1030,7 @@ async def build_daily_short(
 
             _trim_audio_segment(full_mp3, seg_m4a, w_start, seg_dur)
             _slice_srt_for_window(full_srt, seg_srt, w_start, w_end)
-            generate_beat_image(hf_client, beat, png, width, height, seed_idx=beat_counter)
+            generate_beat_image(hf_client, beat, plan, png, width, height, seed_idx=beat_counter)
             if IMAGE_STATS["fallback"] > MAX_FALLBACK_IMAGES or IMAGE_STATS["reused"] > MAX_REUSED_IMAGES:
                 raise RuntimeError(
                     "Too many images could not be generated (plain drawings: "
@@ -933,7 +1092,7 @@ async def main():
     if plan is None:
         raise RuntimeError("Could not get narration between 120 and 162 seconds; nothing was uploaded.")
 
-    await build_daily_short(plan.scenes, audio_items, hf_client, "short_today.mp4")
+    await build_daily_short(plan, audio_items, hf_client, "short_today.mp4")
     print("Image sources used:", IMAGE_STATS)
 
     final_len = get_audio_duration("short_today.mp4")
@@ -956,3 +1115,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+        
