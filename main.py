@@ -337,7 +337,7 @@ def generate_short_script(
     8. Never put text, captions, or letters inside any `visual_prompt`.
     """
 
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
     last_err: Exception | None = None
     last_problems: list[str] = []
     feedback = notes
