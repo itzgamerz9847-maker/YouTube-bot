@@ -34,8 +34,7 @@ jobs:
           REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID1 }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN1 }}
+   
 
         run: python main.py
       - name: Save updated story history
