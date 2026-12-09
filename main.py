@@ -30,6 +30,16 @@ REFRESH_TOKEN = os.environ["REFRESH_TOKEN"]
 # Optional: free Cloudflare Workers AI image generation (10,000 free neurons per day)
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+# Extra Cloudflare accounts: CF_ACCOUNT_ID + CF_API_TOKEN is the primary one, then
+# CF_ACCOUNT_ID1 + CF_API_TOKEN1, and so on up to 3. When one hits its daily limit, the next is used.
+CF_ACCOUNTS: list[dict] = []
+for _suffix in ("", "1", "2", "3"):
+    _acc = os.environ.get(f"CF_ACCOUNT_ID{_suffix}", "").strip()
+    _tok = os.environ.get(f"CF_API_TOKEN{_suffix}", "").strip()
+    if _acc and _tok:
+        CF_ACCOUNTS.append(
+            {"label": f"Cloudflare account #{len(CF_ACCOUNTS) + 1}", "id": _acc, "token": _tok, "disabled": False}
+        )
 
 VOICE = "en-US-AndrewNeural"
 FALLBACK_VOICES = [
@@ -353,6 +363,7 @@ def generate_short_script(
                         response_mime_type="application/json",
                         response_schema=ShortEpisodePlan,
                         temperature=0.95,
+                        max_output_tokens=60000,
                     ),
                 )
                 plan = repair_plan(ShortEpisodePlan.model_validate_json(response.text))
@@ -613,13 +624,11 @@ def _generate_via_pollinations(
     return False
 
 
-def _generate_via_cloudflare(
-    prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
+def _try_cloudflare_account(
+    acct: dict, prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
 ) -> bool:
-    if not (CF_ACCOUNT_ID and CF_API_TOKEN) or CF_STATE["disabled"]:
-        return False
     url = (
-        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+        f"https://api.cloudflare.com/client/v4/accounts/{acct['id']}"
         "/ai/run/@cf/black-forest-labs/flux-1-schnell"
     )
     tmp_path = f"{out_path}.cf.png"
@@ -630,7 +639,7 @@ def _generate_via_cloudflare(
                 url,
                 data=payload,
                 headers={
-                    "Authorization": f"Bearer {CF_API_TOKEN}",
+                    "Authorization": f"Bearer {acct['token']}",
                     "Content-Type": "application/json",
                 },
             )
@@ -647,20 +656,34 @@ def _generate_via_cloudflare(
             return True
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="ignore")[:300]
-            print(f"Cloudflare image failed (try {attempt + 1}): HTTP {e.code} {detail}")
+            print(f"{acct['label']} image failed (try {attempt + 1}): HTTP {e.code} {detail}")
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             lowered = detail.lower()
             if e.code in (401, 403) or "4006" in detail or "daily free allocation" in lowered:
-                CF_STATE["disabled"] = True
-                print("Cloudflare is unavailable (bad token or daily free limit); skipping it this run.")
+                acct["disabled"] = True
+                print(f"{acct['label']} is unavailable (bad token or daily free limit); skipping it this run.")
                 return False
             time.sleep(3 * (attempt + 1))
         except Exception as e:
-            print(f"Cloudflare image failed (try {attempt + 1}): {e}")
+            print(f"{acct['label']} image failed (try {attempt + 1}): {e}")
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             time.sleep(3 * (attempt + 1))
+    return False
+
+
+def _generate_via_cloudflare(
+    prompt: str, out_path: str, width: int, height: int, condition_type: BeatCondition
+) -> bool:
+    """Try each Cloudflare account in order; a spent or broken account is skipped for the rest of the run."""
+    for acct in CF_ACCOUNTS:
+        if acct["disabled"]:
+            continue
+        if _try_cloudflare_account(acct, prompt, out_path, width, height, condition_type):
+            return True
+        if acct["disabled"] and any(not a["disabled"] for a in CF_ACCOUNTS):
+            print("Switching to the next Cloudflare account...")
     return False
 
 
@@ -1115,4 +1138,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-        
