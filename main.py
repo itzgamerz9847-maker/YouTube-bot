@@ -1070,6 +1070,7 @@ async def build_daily_short(
 
 
 async def main():
+    print(f"Cloudflare accounts configured: {len(CF_ACCOUNTS)}")
     history = load_history()
     youtube = get_youtube_service()
     hf_client = InferenceClient(token=HF_TOKEN)
