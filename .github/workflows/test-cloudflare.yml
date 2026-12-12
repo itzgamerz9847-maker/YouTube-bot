@@ -1,0 +1,37 @@
+name: Test Cloudflare images
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Try one image on each Cloudflare account
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID1: ${{ secrets.CF_ACCOUNT_ID1 }}
+          CF_API_TOKEN1: ${{ secrets.CF_API_TOKEN1 }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, urllib.request, urllib.error
+          for suffix in ("", "1"):
+              acc = os.environ.get(f"CF_ACCOUNT_ID{suffix}", "").strip()
+              tok = os.environ.get(f"CF_API_TOKEN{suffix}", "").strip()
+              label = "primary" if suffix == "" else "secondary"
+              if not acc or not tok:
+                  print(label, "-> missing secret")
+                  continue
+              print(label, "-> account id length", len(acc), "| token length", len(tok))
+              url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+              data = json.dumps({"prompt": "a blocky Roblox character in a colorful town"}).encode()
+              headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+              req = urllib.request.Request(url, data=data, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as r:
+                      body = r.read().decode()
+                  print(label, "-> OK, got", len(body), "bytes")
+              except urllib.error.HTTPError as e:
+                  print(label, "-> HTTP", e.code, e.read().decode()[:300])
+          EOF
